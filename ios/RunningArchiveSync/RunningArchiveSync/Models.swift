@@ -48,6 +48,7 @@ struct WorkoutPayload: Codable, Identifiable {
     let runningSpeedSamples: [MetricSamplePayload]?
     // Optional keeps payloads cached by older app versions decodable.
     let intervals: [WorkoutIntervalPayload]?
+    var elevationGainM: Double? = nil
 }
 
 struct SyncRequest: Codable {

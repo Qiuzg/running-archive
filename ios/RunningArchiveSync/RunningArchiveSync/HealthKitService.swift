@@ -189,6 +189,7 @@ final class HealthKitService {
             ?? average(heartValues)
         let maximumHeartRate = heartStatistics?.maximumQuantity()?.doubleValue(for: heartUnit)
             ?? heartValues.max()
+        let elevationGainM = (workout.metadata?[HKMetadataKeyElevationAscended] as? HKQuantity)?.doubleValue(for: .meter())
         return WorkoutPayload(
             id: workoutID(workout), name: "户外跑步", startDate: workout.startDate,
             distanceKm: workoutDistanceKm(workout), durationSeconds: workout.duration, city: "",
@@ -197,7 +198,8 @@ final class HealthKitService {
             avgCadence: cadence, avgPower: avgPower, routePoints: points,
             heartRateSamples: heartPayload,
             runningSpeedSamples: speed,
-            intervals: intervals
+            intervals: intervals,
+            elevationGainM: elevationGainM
         )
     }
 

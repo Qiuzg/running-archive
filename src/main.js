@@ -14,6 +14,7 @@ import { initTheme, bindThemeToggle } from "./ui/theme.js";
 import { initPanelCollapse, syncMobileStatsOverlayLayout } from "./ui/panel.js";
 import { initRouter, handleRoute, syncUrlFromState, navigate } from "./ui/router.js";
 import { initShareLab } from "./share-lab.js";
+import { initRaceManager } from "./race-manager.js";
 
 function renderLoadingState() {
   const body = document.getElementById("heroPanelBody");
@@ -156,6 +157,7 @@ async function init() {
   } });
 
   initShareLab();
+  initRaceManager();
 
   renderSummary();
   renderPanelContent();

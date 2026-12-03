@@ -2,10 +2,12 @@ import { store, setActiveTab } from '../state.js';
 import { updateHeroRoute } from '../map.js';
 import { validDate } from '../analytics.js';
 const SHARE_LAB_PATTERN = /^\/share-lab-7k3m9x2p\/?$/;
+const RACE_MANAGER_PATTERN = /^\/manage\/?$/;
+const isOverlayRoute = path => SHARE_LAB_PATTERN.test(path) || RACE_MANAGER_PATTERN.test(path);
 const pathNow = () => window.location.hash.replace(/^#/, '') || '/routes';
 export function handleRoute() {
   const path = pathNow();
-  if (SHARE_LAB_PATTERN.test(path)) return;
+  if (isOverlayRoute(path)) return;
   const stats = path.match(/^\/stats(?:\/(\d{4})(?:\/(\d{1,2})(?:\/(\d{1,2}))?)?)?\/?$/);
   if (stats) {
     const year = Number(stats[1]) || store.selectedStatsYear || new Date().getFullYear();
@@ -36,7 +38,7 @@ export function navigate(path) {
   if (pathNow() !== path) window.location.hash = '#' + path;
 }
 export function syncUrlFromState() {
-  if (SHARE_LAB_PATTERN.test(pathNow()) || pathNow().startsWith('/route/')) return;
+  if (isOverlayRoute(pathNow()) || pathNow().startsWith('/route/')) return;
   let path = `/${store.activePanelTab}`;
   if (store.activePanelTab === 'stats') {
     path += `/${store.selectedStatsYear || new Date().getFullYear()}`;

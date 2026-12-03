@@ -149,15 +149,45 @@ def downsample_list(values, max_items):
     return [values[round(i * step)] for i in range(max_items)]
 
 
-def elevation_gain(elevations, points_to_trim=0):
-    """Compute total elevation gain (positive deltas only) in meters."""
+def elevation_gain(elevations, points_to_trim=0, threshold=2.0):
+    """Compute total elevation gain using spike filtering, smoothing, and hysteresis."""
     if not elevations:
         return 0.0
     elems = elevations[points_to_trim : len(elevations) - points_to_trim] if points_to_trim else elevations
-    valid = [e for e in elems if e is not None]
-    if len(valid) < 2:
+    valid = [float(e) for e in elems if e is not None and math.isfinite(float(e))]
+    n = len(valid)
+    if n < 2:
         return 0.0
-    gain = sum(max(0, valid[i] - valid[i - 1]) for i in range(1, len(valid)))
+    if n >= 200:
+        med_w, mean_w = 5, 7
+    elif n >= 20:
+        med_w, mean_w = 3, 3
+    else:
+        med_w, mean_w = 1, 1
+    vals = valid
+    if med_w > 1:
+        half = med_w // 2
+        vals = [
+            sorted(vals[max(0, i - half) : min(n, i + half + 1)])[
+                len(vals[max(0, i - half) : min(n, i + half + 1)]) // 2
+            ]
+            for i in range(n)
+        ]
+    if mean_w > 1:
+        half = mean_w // 2
+        vals = [
+            sum(vals[max(0, i - half) : min(n, i + half + 1)])
+            / len(vals[max(0, i - half) : min(n, i + half + 1)])
+            for i in range(n)
+        ]
+    ref = vals[0]
+    gain = 0.0
+    for val in vals[1:]:
+        if val - ref >= threshold:
+            gain += val - ref
+            ref = val
+        elif ref - val >= threshold:
+            ref = val
     return round(gain, 0)
 
 

@@ -5,10 +5,12 @@ from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.staticfiles import StaticFiles
 
 from .database import engine, Base, DB_PATH
+from .race_classifier import ensure_schema_columns
 from .routers import routes, races, runs, stats, cities, admin, config, apple_sync
 
 # Create tables on startup if they don't exist
 Base.metadata.create_all(bind=engine)
+ensure_schema_columns(engine)
 
 app = FastAPI(
     title="Running Archive API",

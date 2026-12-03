@@ -51,6 +51,7 @@ class Race(Base):
     max_heart_rate = Column(Integer, nullable=True)
     avg_cadence = Column(Float, nullable=True)
     avg_power = Column(Float, nullable=True)
+    customized = Column(Boolean, default=False)
 
     route = relationship("Route", back_populates="race")
 
@@ -71,7 +72,8 @@ class RunRecord(Base):
     max_heart_rate = Column(Integer, nullable=True)
     avg_cadence = Column(Float, nullable=True)
     avg_power = Column(Float, nullable=True)
-    source = Column(String, default="apple")    # apple, strava, manual
+    source = Column(String, default="apple")    # apple, strava, manual, healthkit
+    race_excluded = Column(Boolean, default=False)
 
     route = relationship("Route", back_populates="run_records")
 

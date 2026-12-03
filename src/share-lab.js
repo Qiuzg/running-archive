@@ -96,7 +96,10 @@ function makeOverlay() {
         <h1>分享实验室</h1>
         <p>选择一条跑步记录，在当前设备直接生成图片。</p>
       </div>
-      <button class="share-lab__close" type="button" aria-label="关闭">×</button>
+      <div class="share-lab__header-actions">
+        <button class="share-lab__switch" type="button" id="shareGoRaceManager">比赛管理</button>
+        <button class="share-lab__close" type="button" aria-label="关闭">×</button>
+      </div>
     </header>
     <div class="share-lab__workspace">
       <aside class="share-lab__controls">
@@ -133,6 +136,13 @@ function makeOverlay() {
   document.body.append(overlay);
 
   overlay.querySelector(".share-lab__close").addEventListener("click", closeShareLab);
+  overlay.querySelector("#shareGoRaceManager")?.addEventListener("click", () => {
+    overlay?.remove();
+    overlay = null;
+    renderedBlob = null;
+    clearTimeout(autoGenerateTimer);
+    window.location.hash = "#/manage";
+  });
   overlay.querySelector("#shareGenerate").addEventListener("click", generateSelectedCard);
   overlay.querySelector("#shareNative").addEventListener("click", shareGeneratedCard);
   overlay.querySelector("#shareDownload").addEventListener("click", (event) => {

@@ -148,7 +148,8 @@ final class ArchiveStore: ObservableObject {
             avgPower: workout.power,
             routePoints: routePoints,
             heartRateSamples: samples(.heartRate),
-            runningSpeedSamples: samples(.speed), intervals: workout.intervals)
+            runningSpeedSamples: samples(.speed), intervals: workout.intervals,
+            elevationGainM: workout.elevationGain)
         // Transient/partial HealthKit reads must be retried, rather than becoming permanent missing charts.
         if workout.readIssues.isEmpty {
             try? await cache?.save(payload: payload)
@@ -410,7 +411,7 @@ final class ArchiveStore: ObservableObject {
             name: name,
             city: payload.city,
             distanceKm: payload.distanceKm,
-            elevationGain: elevationGain(points.map(\.altitude)),
+            elevationGain: payload.elevationGainM ?? elevationGain(points.map(\.altitude)),
             previewCoordinates: sample(points: points, limit: 300).map { [$0.longitude, $0.latitude] },
             coordinates: sample(points: points, limit: detailMapPointLimit).map { [$0.longitude, $0.latitude] },
             elevations: points.map(\.altitude),
@@ -544,12 +545,37 @@ final class ArchiveStore: ObservableObject {
         return (0..<limit).map { items[Int((Double($0) * step).rounded())] }
     }
 
-    private func elevationGain(_ values: [Double]) -> Double {
-        guard values.count > 1 else { return 0 }
-        return values.dropFirst().enumerated().reduce(0) { result, pair in
-            let change = pair.element - values[pair.offset]
-            return result + ((0.2...30).contains(change) ? change : 0)
+    private func elevationGain(_ values: [Double], threshold: Double = 2.0) -> Double {
+        let valid = values.filter(\.isFinite)
+        let n = valid.count
+        guard n > 1 else { return 0 }
+        let (medW, meanW) = n >= 200 ? (5, 7) : (n >= 20 ? (3, 3) : (1, 1))
+        var smoothed = valid
+        if medW > 1 {
+            let half = medW / 2
+            smoothed = (0..<n).map { i in
+                let slice = smoothed[max(0, i - half)...min(n - 1, i + half)].sorted()
+                return slice[slice.count / 2]
+            }
         }
+        if meanW > 1 {
+            let half = meanW / 2
+            smoothed = (0..<n).map { i in
+                let slice = smoothed[max(0, i - half)...min(n - 1, i + half)]
+                return slice.reduce(0, +) / Double(slice.count)
+            }
+        }
+        var ref = smoothed[0]
+        var gain = 0.0
+        for value in smoothed.dropFirst() {
+            if value - ref >= threshold {
+                gain += value - ref
+                ref = value
+            } else if ref - value >= threshold {
+                ref = value
+            }
+        }
+        return (gain * 10).rounded() / 10
     }
 
     private func upsertRoute(_ route: ArchiveRouteSummary) {

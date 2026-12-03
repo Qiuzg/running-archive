@@ -8,7 +8,15 @@ async function request(path, { allowMissing = false, ...opts } = {}) {
     const res = await fetch(url, { ...opts, signal: controller.signal });
     if (!res.ok) {
       if (allowMissing && res.status === 404) return null;
-      throw new Error(`API ${res.status}: ${url}`);
+      let detail = '';
+      try {
+        const body = await res.json();
+        if (typeof body?.detail === 'string') detail = body.detail;
+      } catch (_) {}
+      const err = new Error(detail ? `API ${res.status}: ${detail}` : `API ${res.status}: ${url}`);
+      err.status = res.status;
+      err.detail = detail;
+      throw err;
     }
     return res.status === 204 ? null : await res.json();
   } finally { clearTimeout(timer); }
@@ -86,3 +94,62 @@ export async function fetchDataVersion() {
   return health.data_version || null;
 }
 export function clearRouteCache() { routeDetails.clear(); }
+
+function adminHeaders(token, extra = {}) {
+  return {
+    Authorization: `Bearer ${token}`,
+    ...extra,
+  };
+}
+
+export function verifyAdminToken(token) {
+  return request('/admin/verify', {
+    headers: adminHeaders(token),
+    cache: 'no-store',
+  });
+}
+
+export function autoClassifyRaces(token) {
+  return request('/admin/races/auto-classify', {
+    method: 'POST',
+    headers: adminHeaders(token),
+  });
+}
+
+export function updateAdminRace(token, raceId, payload) {
+  return request(`/admin/races/${encodeURIComponent(raceId)}`, {
+    method: 'PUT',
+    headers: adminHeaders(token, { 'Content-Type': 'application/json' }),
+    body: JSON.stringify(payload),
+  });
+}
+
+export function createAdminRace(token, payload) {
+  return request('/admin/races', {
+    method: 'POST',
+    headers: adminHeaders(token, { 'Content-Type': 'application/json' }),
+    body: JSON.stringify(payload),
+  });
+}
+
+export function deleteAdminRace(token, raceId) {
+  return request(`/admin/races/${encodeURIComponent(raceId)}`, {
+    method: 'DELETE',
+    headers: adminHeaders(token),
+  });
+}
+
+export function promoteRunToRace(token, runId, payload = {}) {
+  return request(`/admin/runs/${encodeURIComponent(runId)}/promote`, {
+    method: 'POST',
+    headers: adminHeaders(token, { 'Content-Type': 'application/json' }),
+    body: JSON.stringify(payload),
+  });
+}
+
+export function demoteRaceToRun(token, raceId) {
+  return request(`/admin/races/${encodeURIComponent(raceId)}/demote`, {
+    method: 'POST',
+    headers: adminHeaders(token),
+  });
+}
