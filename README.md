@@ -39,6 +39,17 @@ npm run build
 
 地图上方浮动显示累计里程、年度跑量、全马 PB、半马 PB、完赛场次。点击路线或比赛记录后，地图会显示轨迹和心率、配速、用时、爬升等统计。手机端曲线图默认折叠，只有手动展开时才创建配速、海拔和心率曲线。
 
+## 赛事管理（网页）
+
+浏览器访问 `/#/manage` 进入隐藏的赛事管理页，使用与手机同步相同的 `RUNNING_SYNC_TOKEN` 作为管理令牌；令牌默认只保存在当前标签页，也可勾选记住。可以：
+
+- 自动识别未归类比赛：仅把 41–44km / 20–23km 且上午开始的跑步提升为比赛；
+- 手动晋级或降级：把任意跑步设为比赛，或把比赛退回普通跑步（降级后自动同步不会再次识别）；
+- 创建、编辑、删除比赛，维护名称、类型、日期、城市、距离、成绩、号码布和备注；
+- 在比赛与跑步列表间筛选、搜索，并触发路线快照刷新。
+
+升级后的比赛（`Race.customized`）会在后续数据库重建中保留。对应的 `/api/admin/*` 接口需要 `Bearer RUNNING_SYNC_TOKEN`；服务端启动与迁移共用 `server/race_classifier.py` 的 `ensure_schema_columns` 做增量列升级。
+
 ## 同步与自动更新
 
 App 同步成功后，可见网页每 15 秒检查数据版本。有变化才获取新记录，一起更新首页汇总、统计和比赛列表；网络失败保留旧数据并重试，返回网页时立即检查。
@@ -210,9 +221,11 @@ node --check route-index.generated.js
 node --check app.js
 node --check sync/strava-sync.mjs
 python3 -m py_compile sync/apple-health-import.py server/migrate.py
+npm run test:web
+python3 -m unittest discover -s tests -p 'test_*.py'
 npm run build
 ```
 
-PC 端导航、年度回顾和 PB 的口径与验证记录见 [PC 端优化记录](docs/pc-refinements.md)。运行 `npm run test:web` 可检查前端统计及加载逻辑。
+后端测试依赖见 `server/requirements-test.txt`。PC 端导航、年度回顾和 PB 的口径与验证记录见 [PC 端优化记录](docs/pc-refinements.md)。运行 `npm run test:web` 可检查前端统计及加载逻辑。
 
 项目起源与功能演进收录在图文开发手记 `journal.html`，顶部 App 导航直接进入，支持目录跳转、配图放大及浏览器打印。

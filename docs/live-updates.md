@@ -1,6 +1,6 @@
 # 网页自动更新与轨迹快照
 
-更新日期：2026-10-26。
+更新日期：2026-12-03。
 
 ## 两条更新链路
 
@@ -87,6 +87,11 @@ API 启动和完整数据迁移共用该升级函数；升级检查放在 `BEGIN
 标准部署脚本在重启后检查实际运行的 OpenAPI 请求模型是否包含 `intervals`。
 发布同步功能时必须一起检查请求模型、ORM 模型和表结构，不能只复制路由文件。
 
+> 2026-12-03 起列升级并入 `server/race_classifier.py` 的 `ensure_schema_columns`，
+> 同时覆盖 `routes.intervals`、`run_records.race_excluded` 与 `races.customized`；
+> 旧的 `server/schema_upgrade.py` 已移除。API 启动、完整迁移和管理 CLI 共用该函数，
+> 并发添加同一列时以第二次 `PRAGMA table_info` 校验结果为准。
+
 此次发布先在数据库隔离副本上验证，再停止 API、使用 SQLite backup 接口备份、
 替换配套代码并启动服务；未执行生成数据重建。生产备份位于
 `/opt/running-archive/backups/sync-schema-20261026-234133/`，包含原数据库、旧代码及前后数据校验结果。
@@ -100,3 +105,23 @@ API 启动和完整数据迁移共用该升级函数；升级检查放在 `BEGIN
 随后北京时间 23:42:38–23:42:39 收到 3 次真实同步请求，均返回 200，路线和跑步记录分别
 增加至 345、365 条，最新 HealthKit 跑步日期为 2026-10-26，3 条路线保存了训练段。
 23:43:07 网页快照生成成功，通知队列已清空，确认上传、入库与快照更新链路恢复。
+
+## 2026-12-03：赛事管理、自动归类与海拔计算
+
+新增网页赛事管理页 `/#/manage`：使用 `RUNNING_SYNC_TOKEN` 登录后可自动识别未归类比赛、
+手动晋级/降级、创建/编辑/删除比赛，并在比赛与跑步列表间筛选。令牌默认仅存于当前标签页。
+自动归类只把上午开始的 41–44km / 20–23km 跑步提升为比赛；手动降级会写入
+`run_records.race_excluded`，后续同步不会再次提升同一条跑步。
+
+服务端新增 `/api/admin/*`（Bearer `RUNNING_SYNC_TOKEN`）：`verify`、跑步增删改、
+`races/auto-classify`、`runs/{id}/promote`、`races/{id}/demote` 及比赛增删改。
+这些写操作在成功后请求快照刷新；自定义比赛（`races.customized`）在完整迁移重建时保留，
+不会因生成的 JS 数据覆盖而丢失。同步入库也会按同一规则自动补建比赛并维护标题、城市与 PB。
+
+海拔爬升改为优先读取 HealthKit 运动的 `HKMetadataKeyElevationAscended`；缺失时对路线海拔
+做中值/均值平滑并用 2m 滞回累计，减少 GPS 抖动造成的虚高。iOS 端与网页同步使用同一口径，
+但历史记录不会自动重算，除非重新同步或手动执行迁移工具。
+
+验证：本地后端 26 项 unittest、网页 18 项测试、25 组 iOS 回归与 Vite 构建通过。
+新增赛事管理尚未在真实生产库执行写入；上线前应在数据库副本演练 `promote`/`demote`、
+`ensure_schema_columns` 与快照刷新，并确认 `/api/admin/*` 只暴露在 HTTPS 与令牌保护下。

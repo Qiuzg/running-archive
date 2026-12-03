@@ -21,7 +21,10 @@ city-boundaries.generated.js
 routes/*.js
 assets/
 src/share-lab.js
+src/race-manager.js
 server/routers/apple_sync.py
+server/routers/admin.py
+server/race_classifier.py
 ios/RunningArchiveSync/
 ```
 

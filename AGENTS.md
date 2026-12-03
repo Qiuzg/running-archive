@@ -16,11 +16,14 @@ src/                        # Frontend modules
   state.js                  # Shared client state and derived data
   map.js                    # Leaflet/Amap map runtime and route rendering
   share-lab.js              # Hidden compact/detailed PNG share generator
+  race-manager.js           # Hidden /#/manage race admin: classify, promote/demote, edit
   render/                   # Summary, overlay, route/race/stats panels
   ui/                       # Router, theme, panel collapse/layout
 styles.css                  # Global responsive styles and themes
 server/                     # FastAPI API, SQLAlchemy models, migration, deploy
   routers/apple_sync.py     # Token-protected HealthKit incremental ingestion
+  routers/admin.py          # Token-protected /api/admin run/race management
+  race_classifier.py        # Race classification, schema upgrades, titles, PB/elevation
 scripts/import-apple-health.sh # Safe Apple Health import pipeline
 sync/apple-health-import.py # Apple Health XML/GPX parser
 data.generated.js           # Generated runs/races/profile data
