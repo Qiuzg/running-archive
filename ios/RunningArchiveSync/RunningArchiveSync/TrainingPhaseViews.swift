@@ -93,7 +93,26 @@ struct TrainingPhaseDashboard: View {
                     windowMenu
                 }
             }
-            Text(range(overview.days.first!.date, overview.days.last!.date)).font(.caption).foregroundStyle(.secondary)
+            HStack(alignment: .firstTextBaseline) {
+                Text(range(overview.days.first!.date, overview.days.last!.date)).font(.caption).foregroundStyle(.secondary)
+                Spacer(minLength: 6)
+                if !overview.days.contains(where: { $0.id == today }) {
+                    Button("回到今天") { window = .upcoming; selectedDay = today }
+                        .font(.caption.weight(.semibold))
+                }
+            }
+            if let notice = planNotice(overview) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Label(notice, systemImage: "exclamationmark.circle")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Spacer(minLength: 6)
+                    if training.configured && !training.isWorking {
+                        Button(overview.expired ? "生成新安排" : "更新安排") {
+                            RunningArchiveRuntime.shared.scheduleAnalysis(force: true)
+                        }.font(.caption.weight(.semibold))
+                    }
+                }
+            }
             if dynamicTypeSize.isAccessibilitySize {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
@@ -114,7 +133,10 @@ struct TrainingPhaseDashboard: View {
                     .font(.caption).foregroundStyle(.secondary)
             }.font(.caption)
         }.nativeCard()
-        .onAppear { selectedDay = selected.id }
+        .onAppear {
+            if let selectedDay, overview.days.contains(where: { $0.id == selectedDay }) { return }
+            selectedDay = selected.id
+        }
         .onChange(of: window) { _, _ in
             selectedDay = overview.days.first { $0.id == today }?.id ?? overview.days.first?.id
         }
@@ -124,6 +146,12 @@ struct TrainingPhaseDashboard: View {
         .onChange(of: selectedDay) { _, date in
             if !overview.days.contains(where: { $0.id == date }) { selectedDay = selected.id }
         }
+    }
+    private func planNotice(_ overview: TrainingPhaseOverview) -> String? {
+        if overview.expired { return "本期计划已结束，可生成新的七天安排。" }
+        if overview.profileChanged { return "目标或可训练时间已变化，当前课程仍按旧设置生成。" }
+        if overview.profileUnknown { return "这是旧版计划，未保存生成时的目标，无法核对。" }
+        return nil
     }
     private var windowMenu: some View {
         Menu {
@@ -148,11 +176,23 @@ struct TrainingPhaseDashboard: View {
                 if day.status == .confirmed {
                     Image(systemName: "checkmark.circle.fill").font(.caption2)
                         .foregroundStyle(selected ? Color.white : RunTheme.route).padding(4)
+                } else if let symbol = statusSymbol(day.status) {
+                    Image(systemName: symbol).font(.caption2)
+                        .foregroundStyle(selected ? Color.white : RunTheme.accent).padding(4)
+                        .accessibilityHidden(true)
                 }
             }
         }.buttonStyle(.plain)
             .accessibilityLabel(accessibility)
             .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private func statusSymbol(_ status: TrainingPhaseOverview.Status) -> String? {
+        switch status {
+        case .linked: return "questionmark.circle.fill"
+        case .candidate, .unlinked, .changed, .missing: return "exclamationmark.circle.fill"
+        default: return nil
+        }
     }
 
     @ViewBuilder private func totals(_ overview: TrainingPhaseOverview) -> some View {
