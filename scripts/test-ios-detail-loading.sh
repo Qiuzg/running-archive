@@ -15,6 +15,10 @@ extension ArchiveStore {
         if let saved = rawWorkouts[id] { rawWorkouts[id] = (date, saved.workout) }
     }
     func finishInvalidationsForTest() async { for task in invalidationTasks.values { await task.value } }
+    func memoryCacheCountsForTest() -> (detail: Int, metrics: Int) { (detailCache.count, metricsCache.count) }
+    func memoryCacheIDsForTest() -> (detail: Set<String>, metrics: Set<String>) {
+        (Set(detailCache.keys), Set(metricsCache.keys))
+    }
 }
 SWIFT
 awk 'BEGIN { print "import Foundation" }

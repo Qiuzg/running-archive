@@ -192,4 +192,40 @@ actor HealthArchiveCache {
         descriptor.fetchLimit = 1
         return try context.fetch(descriptor).first
     }
+
+    /// Remove rows that no longer belong to a HealthKit workout. Invalidation
+    /// markers are retained briefly so a late in-flight read cannot recreate
+    /// cached data for a workout that has disappeared.
+    @discardableResult
+    func prune(activeWorkoutIDs: Set<String>, retention: TimeInterval = 30 * 86400, now: Date = .now) throws -> Int {
+        var removed = 0
+        for record in try context.fetch(FetchDescriptor<CachedHealthWorkout>())
+        where !activeWorkoutIDs.contains(record.workoutID) {
+            context.delete(record)
+            removed += 1
+        }
+        for record in try context.fetch(FetchDescriptor<CachedHealthRoute>())
+        where !activeWorkoutIDs.contains(record.workoutID) {
+            context.delete(record)
+            removed += 1
+        }
+        for record in try context.fetch(FetchDescriptor<CachedArchiveState>()) {
+            guard let id = Self.workoutID(forStateKey: record.key) else { continue }
+            guard !activeWorkoutIDs.contains(id) else { continue }
+            if record.key.hasPrefix("presentation-invalidated:") {
+                guard now.timeIntervalSince(record.cachedAt) > retention else { continue }
+            }
+            context.delete(record)
+            removed += 1
+        }
+        if removed > 0 { try context.save() }
+        return removed
+    }
+
+    nonisolated static func workoutID(forStateKey key: String) -> String? {
+        for prefix in ["metrics-v1:", "presentation-invalidated:"] where key.hasPrefix(prefix) {
+            return String(key.dropFirst(prefix.count))
+        }
+        return nil
+    }
 }

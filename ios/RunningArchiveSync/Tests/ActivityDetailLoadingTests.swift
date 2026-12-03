@@ -133,6 +133,16 @@ actor DetailDiskFixture {
     func saveRoute(id: String, summary: ArchiveRouteSummary?) { routes[id] = summary }
     func allRoutes() -> [ArchiveRouteSummary] { Array(routes.values) }
     func counts() -> (saves: Int, invalidations: Int) { (presentationSaves, invalidationCalls) }
+    var pruneCalls = 0
+    var prunedActiveIDs: Set<String> = []
+    func prune(activeWorkoutIDs: Set<String>) {
+        pruneCalls += 1
+        prunedActiveIDs = activeWorkoutIDs
+        payloadEntries = payloadEntries.filter { activeWorkoutIDs.contains($0.key) }
+        metricEntries = metricEntries.filter { activeWorkoutIDs.contains($0.key) }
+        routes = routes.filter { activeWorkoutIDs.contains($0.key) }
+        invalidated = invalidated.filter { activeWorkoutIDs.contains($0.key) }
+    }
 }
 
 final class HealthArchiveCache: @unchecked Sendable {
@@ -164,6 +174,7 @@ final class HealthArchiveCache: @unchecked Sendable {
     func saveRoute(id: String, summary: ArchiveRouteSummary?) async throws { await disk.saveRoute(id: id, summary: summary) }
     func allRouteSummaries() async throws -> [ArchiveRouteSummary] { await disk.allRoutes() }
     func scannedRouteIDs() async throws -> Set<String> { Set(await disk.allRoutes().map(\.id)) }
+    func prune(activeWorkoutIDs: Set<String>) async throws { await disk.prune(activeWorkoutIDs: activeWorkoutIDs) }
 }
 
 @main @MainActor struct ActivityDetailLoadingTests {
@@ -472,6 +483,59 @@ final class HealthArchiveCache: @unchecked Sendable {
         let fullCancelled = await isCancelled(fullOld)
         check(fullCancelled, "a late raw-route response cannot escape a superseded generation")
     }
+    static func cachePruningAndBounds() async throws {
+        let (store, health, container) = await fixture("prune")
+        let stale = workout("deleted", date: .now.addingTimeInterval(-86400))
+        await container.disk.seed(payload: payload(stale), metrics: WorkoutMetricPresentation(workout: stale))
+        await container.disk.saveRoute(id: "deleted", summary: ArchiveRouteSummary(
+            id: "deleted", name: "stale", city: "", distanceKm: 2.5, elevationGain: 0, previewCoordinates: []))
+        health.previews = [preview(health.workouts["prune"]!)]
+        await store.load(force: true, authorize: false, scanRoutes: false)
+        let firstPrune = await container.disk.pruneCalls
+        check(firstPrune == 1, "a successful load prunes cache rows for workouts no longer in HealthKit")
+        let deletedPayload = await container.disk.payloadEntry(id: "deleted", newerThan: nil)
+        check(deletedPayload == nil, "deleted workout payloads do not survive the next load")
+        let deletedMetrics = try await container.disk.metricsEntry(id: "deleted", newerThan: nil)
+        check(deletedMetrics == nil, "deleted workout metrics do not survive the next load")
+        let deletedRoutes = await container.disk.allRoutes()
+        check(deletedRoutes.isEmpty, "deleted workout route previews do not survive the next load")
+        await store.load(force: true, authorize: false, scanRoutes: false)
+        let unchangedPrune = await container.disk.pruneCalls
+        check(unchangedPrune == 1, "an unchanged active set does not rescan the cache")
+        let second = workout("second", date: .now.addingTimeInterval(-7200))
+        health.workouts["second"] = second
+        health.previews.append(preview(second))
+        await store.load(force: true, authorize: false, scanRoutes: false)
+        let changedPrune = await container.disk.pruneCalls
+        check(changedPrune == 2, "a changed active set runs another prune pass")
+
+        for index in 0..<30 {
+            let run = workout("bound-\(index)", date: .now.addingTimeInterval(-3600 - Double(index)))
+            health.workouts[run.uuid] = run
+            health.previews.append(preview(run))
+        }
+        await store.load(force: true, authorize: false, scanRoutes: false)
+        for index in 0..<30 { _ = try await store.activityPresentation(id: "bound-\(index)") }
+        let counts = store.memoryCacheCountsForTest()
+        check(counts.detail <= 12, "detail memory cache is bounded")
+        check(counts.metrics <= 24, "metrics memory cache is bounded")
+        health.previews = [preview(health.workouts["prune"]!)]
+        await store.load(force: true, authorize: false, scanRoutes: false)
+        let remaining = store.memoryCacheIDsForTest()
+        check(remaining.detail.isEmpty && remaining.metrics.isEmpty,
+              "removing workouts releases their bounded memory entries")
+
+        let retainedRun = health.workouts["prune"]!
+        await container.disk.seed(payload: payload(retainedRun), metrics: WorkoutMetricPresentation(workout: retainedRun))
+        let prunesBeforeEmpty = await container.disk.pruneCalls
+        health.previews = []
+        await store.load(force: true, authorize: false, scanRoutes: false)
+        let prunesAfterEmpty = await container.disk.pruneCalls
+        check(prunesAfterEmpty == prunesBeforeEmpty,
+              "an empty HealthKit result with existing activities does not wipe cached payloads")
+        let retained = await container.disk.payloadEntry(id: "prune", newerThan: nil)
+        check(retained != nil, "an empty or permission-limited read keeps the last known payload")
+    }
     static func main() async throws {
         try await coalescing()
         try await independentCancellation()
@@ -479,6 +543,7 @@ final class HealthArchiveCache: @unchecked Sendable {
         try await retryAndPartialReads()
         try await explicitInvalidation()
         try await generationRaces()
+        try await cachePruningAndBounds()
         print("Activity detail loading: \(checks) checks passed")
     }
 }

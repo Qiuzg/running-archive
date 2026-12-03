@@ -73,6 +73,11 @@ final class ArchiveStore: ObservableObject {
     private var presentationVersions: [String: UUID] = [:]
     private var invalidationTasks: [String: Task<Void, Never>] = [:]
     private var detailCache: [String: ArchiveRouteDetail] = [:]
+    private var detailCacheOrder: [String] = []
+    private var metricsCacheOrder: [String] = []
+    private let detailCacheLimit = 12
+    private let metricsCacheLimit = 24
+    private var lastPrunedActiveIDs: Set<String>?
     private var routeLookup: [String: ArchiveRouteSummary] = [:]
     private var routeScanTask: Task<Void, Never>?
     private var heartRateProfileValue: AnalysisHeartRateProfile?
@@ -129,7 +134,12 @@ final class ArchiveStore: ObservableObject {
             await persistOverview()
 
             if let cache {
-                let activeIDs = Set(previews.map(\.id))
+                // An empty preview list can also mean revoked/limited read access.
+                // Only prune when the read is non-empty or there was nothing to lose.
+                if lastPrunedActiveIDs != activeIDs, !activeIDs.isEmpty || previous.isEmpty,
+                   (try? await cache.prune(activeWorkoutIDs: activeIDs)) != nil {
+                    lastPrunedActiveIDs = activeIDs
+                }
                 setRoutes(orderedRoutes(try await cache.allRouteSummaries().filter { activeIDs.contains($0.id) }))
             }
             isLoading = false
@@ -144,7 +154,10 @@ final class ArchiveStore: ObservableObject {
         let key = readKey(id: id), startedAt = Date.now
         await invalidationTasks[id]?.value
         try requireCurrent(key, id: id)
-        if let detail = detailCache[id], presentationCutoff(id: id).map({ (presentationDates[id] ?? .distantPast) >= $0 }) ?? true { return detail }
+        if let detail = detailCache[id], presentationCutoff(id: id).map({ (presentationDates[id] ?? .distantPast) >= $0 }) ?? true {
+            touchDetailCache(id)
+            return detail
+        }
 
         let activity = activities.first { $0.id == id }
         let recentCutoff = Calendar.current.date(byAdding: .day, value: -7, to: .now) ?? .distantPast
@@ -174,8 +187,9 @@ final class ArchiveStore: ObservableObject {
         guard !Task.isCancelled, key == readKey(id: id) else { return (activityRoutePreview(id: id), nil) }
         let cutoff = presentationCutoff(id: id)
         if let cutoff, (presentationDates[id] ?? .distantPast) < cutoff {
-            metricsCache[id] = nil; detailCache[id] = nil
+            setCachedMetrics(nil, id: id); setCachedDetail(nil, id: id)
         }
+        touchMetricsCache(id)
         var metrics = metricsCache[id]
         if metrics == nil, !invalidatedPresentations.contains(id) {
             let saved = try? await cache?.metricsEntry(id: id, newerThan: cutoff)
@@ -185,17 +199,21 @@ final class ArchiveStore: ObservableObject {
         }
         // Old chart caches predate independent kilometer splits; rebuild once from HealthKit.
         if metrics?.isCurrentPresentation != true { metrics = nil }
-        metricsCache[id] = metrics
+        setCachedMetrics(metrics, id: id)
         if detailCache[id] == nil, !invalidatedPresentations.contains(id),
            let saved = try? await cache?.workoutPayloadEntry(id: id, newerThan: cutoff) {
             guard !Task.isCancelled, key == readKey(id: id) else { return (activityRoutePreview(id: id), nil) }
             let payload = saved.payload, name = activities.first { $0.id == id }?.name ?? saved.payload.name
             let detail = await Task.detached(priority: .userInitiated) { Self.makeDetail(payload: payload, name: name) }.value
             guard !Task.isCancelled, key == readKey(id: id) else { return (activityRoutePreview(id: id), nil) }
-            detailCache[id] = detail
+            setCachedDetail(detail, id: id)
             if presentationDates[id] == nil { presentationDates[id] = saved.cachedAt }
         }
-        return (detailCache[id] ?? activityRoutePreview(id: id), metrics)
+        if let detail = detailCache[id] {
+            touchDetailCache(id)
+            return (detail, metrics)
+        }
+        return (activityRoutePreview(id: id), metrics)
     }
 
     /// Read one set of native data for the map, all five charts, and running-form facts.
@@ -213,7 +231,10 @@ final class ArchiveStore: ObservableObject {
         let key = readKey(id: id), startedAt = Date.now
         let cached = await cachedActivityPresentation(id: id)
         try requireCurrent(key, id: id)
-        if let route = detailCache[id], let metrics = cached.1 { return (route, metrics) }
+        if let route = detailCache[id], let metrics = cached.1 {
+            touchDetailCache(id)
+            return (route, metrics)
+        }
         async let distances = readDetailDistances(id: id)
         var workout = try await exportWorkout(id: id)
         let distanceResult = try await distances
@@ -245,15 +266,18 @@ final class ArchiveStore: ObservableObject {
         }
         try requireCurrent(key, id: id)
         if workout.readIssues.isEmpty {
-            metricsCache[id] = metrics
+            setCachedMetrics(metrics, id: id)
             presentationDates[id] = .now
             invalidatedPresentations.remove(id)
-        } else { metricsCache.removeValue(forKey: id) }
+        } else { setCachedMetrics(nil, id: id) }
         return (try await cacheDetail(payload: payload, persistRoute: workout.readIssues["gps"] == nil, expectedKey: key), metrics)
     }
 
     func activityRoutePreview(id: String) -> ArchiveRouteDetail? {
-        if let detail = detailCache[id] { return detail }
+        if let detail = detailCache[id] {
+            touchDetailCache(id)
+            return detail
+        }
         guard let route = routeLookup[id] else { return nil }
         return ArchiveRouteDetail(id: route.id, name: route.name, city: route.city,
             distanceKm: route.distanceKm, elevationGain: route.elevationGain,
@@ -282,7 +306,7 @@ final class ArchiveStore: ObservableObject {
     }
 
     func invalidateActivityPresentation(id: String) {
-        metricsCache[id] = nil; detailCache[id] = nil; presentationDates[id] = nil; rawWorkouts[id] = nil
+        setCachedMetrics(nil, id: id); setCachedDetail(nil, id: id); presentationDates[id] = nil; rawWorkouts[id] = nil
         presentationVersions[id] = UUID()
         invalidatedPresentations.insert(id)
         let date = Date.now, previous = invalidationTasks[id], cache = cache
@@ -308,7 +332,7 @@ final class ArchiveStore: ObservableObject {
         let name = activity?.name ?? payload.name
         let detail = await Task.detached(priority: .userInitiated) { Self.makeDetail(payload: payload, name: name) }.value
         try requireCurrent(key, id: id)
-        detailCache[id] = detail
+        setCachedDetail(detail, id: id)
         if presentationDates[id] == nil { presentationDates[id] = .now }
         if let index = activities.firstIndex(where: { $0.id == id }) {
             let updated = ArchiveActivity(activity: activities[index], payload: payload)
@@ -708,6 +732,39 @@ final class ArchiveStore: ObservableObject {
         guard items.count > limit, limit > 1 else { return items }
         let step = Double(items.count - 1) / Double(limit - 1)
         return (0..<limit).map { items[Int((Double($0) * step).rounded())] }
+    }
+
+
+    private func setCachedDetail(_ detail: ArchiveRouteDetail?, id: String) {
+        detailCache[id] = detail
+        detailCacheOrder.removeAll { $0 == id }
+        guard detail != nil else { return }
+        detailCacheOrder.append(id)
+        while detailCacheOrder.count > detailCacheLimit {
+            detailCache.removeValue(forKey: detailCacheOrder.removeFirst())
+        }
+    }
+
+    private func setCachedMetrics(_ metrics: WorkoutMetricPresentation?, id: String) {
+        metricsCache[id] = metrics
+        metricsCacheOrder.removeAll { $0 == id }
+        guard metrics != nil else { return }
+        metricsCacheOrder.append(id)
+        while metricsCacheOrder.count > metricsCacheLimit {
+            metricsCache.removeValue(forKey: metricsCacheOrder.removeFirst())
+        }
+    }
+
+    private func touchDetailCache(_ id: String) {
+        guard detailCache[id] != nil else { return }
+        detailCacheOrder.removeAll { $0 == id }
+        detailCacheOrder.append(id)
+    }
+
+    private func touchMetricsCache(_ id: String) {
+        guard metricsCache[id] != nil else { return }
+        metricsCacheOrder.removeAll { $0 == id }
+        metricsCacheOrder.append(id)
     }
 
     nonisolated private static func elevationGain(_ values: [Double], threshold: Double = 2.0) -> Double {
