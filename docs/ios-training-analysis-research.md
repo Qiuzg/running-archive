@@ -175,3 +175,7 @@ Garmin Race Widget 的官方流程是添加比赛和目标、同步设备、查�
 本轮将上述建议接入正式 App：固定课程和邻日结构进入 AI 请求及生成指纹，本机核对执行结构、衔接和异步窗口后保存；训练日历精简并集中选中日内容；公里表与五项过程图共享区间和光标；日历可预览交换两天及复制到下周，保留完成证据并原子提交。没有新增训练评分、主观反馈或未经验证的多周备赛模型。
 
 官方设计参考仍分别是 [COROS Training Hub 的指标联动和选段](https://coros.com/stories/coros-coaches/c/how-to-analyze-your-workouts)、[COROS 手机课程及整周复制](https://support.coros.com/hc/en-us/articles/360048955151-Creating-and-Using-Training-Plans)。固定课程 JSON、并发复核、预览事务和移动端上下图布局是本项目实现，不声称复制厂商算法。实现和最新验收见 [移动端说明](../ios/RunningArchiveSync/MOBILE_CLIENT.md#训练规划日历与公里联动2026-11-11)。
+
+## 后台同步补充（2026-12-03）
+
+HealthKit observer 先确认再读取；自动同步已配置或 AI 训练已配置时开启 background delivery。后台唤醒仅在不前台时执行一次受限检查，不弹授权，需此前在前台授权过；不会建立后台定时器，回前台仍立即检查。仍未引入 BGTaskScheduler 或后台 URLSession，系统挂起后不保证完成，幂等台账会在下次前台继续。

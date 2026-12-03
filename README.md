@@ -134,7 +134,7 @@ JSON 可在 App 内查看，API Key 保存在本机钥匙串；模型调用仅�
 
 首页地图已恢复路线探索改动前的实现；点击独立的“路线档案”入口后，才启动位置候选与跑步历史探索，关闭即停止相关任务；仅对高置信度的整条重复路线自动归组，支持人工加入、移出与恢复自动。原始记录不变，地图按视野限量绘制，详见 [路线档案探索](ios/RunningArchiveSync/MOBILE_CLIENT.md#路线档案探索2026-10-22)。
 
-打开 App 会在配置有效时自动检查并上传新增跑步，首次补传最近 7 天，之后持续补齐新增与离线积压；更早历史仍手动补传。刷新请求合并，SwiftData/分析缓存读写在后台处理，历史分析暂停状态可恢复。调研依据见 [训练分析调研](docs/ios-training-analysis-research.md)，14 组 iOS 回归及两套 SDK 的构建命令见 [本地验证](ios/RunningArchiveSync/README.md#本地验证)。
+打开 App 会在配置有效时自动检查并上传新增跑步，首次补传最近 7 天，之后持续补齐新增与离线积压；更早历史仍手动补传。HealthKit 后台通知会先确认再尝试一次受限上传，自动同步或 AI 训练已配置时开启后台送达；空读取或权限收回不会清空最后缓存。刷新请求合并，SwiftData/分析缓存读写在后台处理，历史分析暂停状态可恢复。调研依据见 [训练分析调研](docs/ios-training-analysis-research.md)，25 组 iOS 回归及两套 SDK 的构建命令见 [本地验证](ios/RunningArchiveSync/README.md#本地验证)。
 
 操作、字段口径、分享版式和验证命令见 [手机客户端说明](ios/RunningArchiveSync/MOBILE_CLIENT.md)。
 
