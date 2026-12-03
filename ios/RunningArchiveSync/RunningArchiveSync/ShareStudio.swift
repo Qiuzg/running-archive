@@ -9,7 +9,15 @@ enum ShareLayout: String, CaseIterable, Identifiable {
     case detailed = "竖屏 9:16"
     var id: Self { self }
     var size: CGSize { self == .compact ? CGSize(width: 1080, height: 1440) : CGSize(width: 1080, height: 1920) }
-    var mapSize: CGSize { size }
+    var mapSize: CGSize { mapSize(metricCount: 3) }
+    func mapSize(metricCount: Int) -> CGSize {
+        let extraRows = RunShareContent.metricRows(count: metricCount) - 1
+        return CGSize(width: size.width, height: (self == .compact ? 940 : 1400) - CGFloat(extraRows) * 150)
+    }
+    // Keep route geometry clear of the overlaid title and map edges.
+    static func routeViewport(in size: CGSize) -> CGRect {
+        CGRect(x: 80, y: 270, width: max(1, size.width - 160), height: max(1, size.height - 340))
+    }
     // 1.5x keeps the exported PNG sharper than the web canvas while avoiding
     // the very large intermediate bitmaps that can lock up an iPhone.
     var renderScale: CGFloat { 1.5 }
@@ -34,7 +42,9 @@ struct ShareStudioView: View {
     @State private var mapProvider: ShareMapProvider = .leaflet
     @State private var darkCard = false
     @State private var includeQRCode = false
+    @State private var chosenMetrics: Set<RunShareMetric>?
     @State private var renderedImage: UIImage?
+    @State private var renderedMetrics: [RunShareMetricValue] = []
     @State private var isRendering = false
     @State private var showingShareSheet = false
     @State private var showingActivityPicker = false
@@ -53,6 +63,19 @@ struct ShareStudioView: View {
     private var selected: ArchiveActivity? {
         store.activities.first { $0.id == selectedID } ?? initialActivity ?? store.activities.first
     }
+
+    private var availableMetrics: [RunShareMetricValue] {
+        guard let selected else { return [] }
+        return RunShareContent.values(pace: selected.pace, duration: selected.duration,
+            averageHeartRate: selected.avgHeartRate, maximumHeartRate: selected.maxHeartRate,
+            cadence: selected.avgCadence, power: selected.avgPower, elevation: selectedRoute?.elevationGain)
+    }
+    private var visibleMetricIDs: Set<RunShareMetric> {
+        let available = availableMetrics.map(\.metric)
+        return chosenMetrics.map { RunShareContent.normalized($0, available: available) }
+            ?? RunShareContent.defaults(available: available)
+    }
+    private var visibleMetrics: [RunShareMetricValue] { availableMetrics.filter { visibleMetricIDs.contains($0.metric) } }
 
     private var selectedRoute: ArchiveRouteSummary? {
         store.routeSummary(id: selected?.routeId)
@@ -121,6 +144,10 @@ struct ShareStudioView: View {
         .onChange(of: mapProvider) { _, _ in invalidateRenderedImage() }
         .onChange(of: darkCard) { _, _ in invalidateRenderedImage() }
         .onChange(of: includeQRCode) { _, _ in invalidateRenderedImage() }
+        .onChange(of: chosenMetrics) { _, _ in invalidateRenderedImage() }
+        .onChange(of: availableMetrics) { _, _ in
+            if isRendering || (renderedImage != nil && renderedMetrics != visibleMetrics) { invalidateRenderedImage() }
+        }
         .sheet(isPresented: $showingShareSheet) {
             if let renderedImage { ShareSheet(items: [renderedImage]) }
         }
@@ -160,7 +187,7 @@ struct ShareStudioView: View {
                         Image(uiImage: renderedImage).resizable().frame(width: geometry.size.width, height: geometry.size.height)
                     } else if let selected, let previewRoute {
                         ShareCardView(activity: selected, route: previewRoute, mapImage: nil, layout: layout,
-                            title: displayTitle, dark: darkCard, includeQRCode: includeQRCode)
+                            title: displayTitle, dark: darkCard, includeQRCode: includeQRCode, metrics: visibleMetrics)
                             .scaleEffect(scale, anchor: .topLeading)
                             .frame(width: geometry.size.width, height: geometry.size.height, alignment: .topLeading)
                     } else {
@@ -205,14 +232,48 @@ struct ShareStudioView: View {
                 Divider()
                 HStack {
                     Label("地图", systemImage: "map")
-                    Spacer()
+                    Spacer(minLength: 24)
                     Picker("地图", selection: $mapProvider) {
                         ForEach(ShareMapProvider.allCases) { Text($0.rawValue).tag($0) }
-                    }.pickerStyle(.menu).labelsHidden().tint(RunTheme.route)
+                    }.pickerStyle(.segmented).frame(width: 160)
                 }
             }
             .font(.subheadline).padding(16)
             .background(RunTheme.panel, in: RoundedRectangle(cornerRadius: 18))
+
+            DisclosureGroup {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("距离保留为大号主指标。下方可选 \(RunShareContent.minimumCount(available: availableMetrics.map(\.metric)))–\(min(RunShareContent.maximumCount, availableMetrics.count)) 项，最多两行；仅列出本次有数据的指标。")
+                        .font(.caption).foregroundStyle(.secondary)
+                    ForEach(availableMetrics) { item in
+                        let isSelected = visibleMetricIDs.contains(item.metric)
+                        Button {
+                            var next = visibleMetricIDs
+                            if isSelected { next.remove(item.metric) } else { next.insert(item.metric) }
+                            chosenMetrics = RunShareContent.normalized(next, available: availableMetrics.map(\.metric))
+                        } label: {
+                            HStack {
+                                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                                    .foregroundStyle(isSelected ? RunTheme.accent : .secondary)
+                                Text(item.metric.title).foregroundStyle(.primary)
+                                Spacer()
+                                Text(item.value + (item.metric.unit.isEmpty ? "" : " " + item.metric.unit))
+                                    .font(.caption).foregroundStyle(.secondary).monospacedDigit()
+                            }.padding(.vertical, 4).contentShape(Rectangle())
+                        }.buttonStyle(.plain)
+                            .disabled(isSelected ? visibleMetricIDs.count <= RunShareContent.minimumCount(available: availableMetrics.map(\.metric))
+                                      : visibleMetricIDs.count >= RunShareContent.maximumCount)
+                            .accessibilityAddTraits(isSelected ? .isSelected : [])
+                    }
+                    Button("恢复默认指标") { chosenMetrics = nil }.font(.caption)
+                }.padding(.top, 12)
+            } label: {
+                HStack {
+                    Label("显示指标", systemImage: "slider.horizontal.3")
+                    Spacer()
+                    Text("距离 + \(visibleMetrics.count) 项").font(.caption).foregroundStyle(.secondary)
+                }.font(.subheadline)
+            }.padding(16).background(RunTheme.panel, in: RoundedRectangle(cornerRadius: 18))
 
             VStack(alignment: .leading, spacing: 14) {
                 Text("分享标题").font(.subheadline.weight(.medium))
@@ -327,7 +388,9 @@ struct ShareStudioView: View {
     private func invalidateRenderedImage() {
         renderRequested = false
         renderToken &+= 1
+        isRendering = false
         renderedImage = nil
+        renderedMetrics = []
         errorMessage = nil
         noticeMessage = nil
     }
@@ -354,38 +417,47 @@ struct ShareStudioView: View {
     @MainActor private func render() async {
         guard renderRequested, let activity = selected, let routeID = activity.routeId else { return }
         let requestedActivityID = activity.id
+        let generation = renderToken
+        let metrics = visibleMetrics
+        let requestedLayout = layout
+        let requestedDark = darkCard
+        let requestedProvider = mapProvider
+        let requestedTitle = displayTitle
+        let requestedQRCode = includeQRCode
         isRendering = true
         errorMessage = nil
         noticeMessage = nil
-        defer { isRendering = false }
+        defer { if renderToken == generation { isRendering = false } }
         do {
             let detail = try await store.routeDetail(id: routeID)
-            guard !Task.isCancelled, renderRequested, selectedID == requestedActivityID else { return }
+            guard !Task.isCancelled, renderRequested, renderToken == generation, selectedID == requestedActivityID, metrics == visibleMetrics else { return }
             let mapImage = try await ShareImageGenerator.routeSnapshot(
                 coordinates: detail.mapCoordinates,
-                size: layout.mapSize,
-                dark: darkCard,
-                provider: mapProvider,
-                scale: layout.renderScale
+                size: requestedLayout.mapSize(metricCount: metrics.count),
+                dark: requestedDark,
+                provider: requestedProvider,
+                scale: requestedLayout.renderScale
             )
-            guard !Task.isCancelled, renderRequested, selectedID == requestedActivityID else { return }
+            guard !Task.isCancelled, renderRequested, renderToken == generation, selectedID == requestedActivityID, metrics == visibleMetrics else { return }
             let displayActivity = store.activities.first { $0.id == activity.id } ?? activity
             let card = ShareCardView(
                 activity: displayActivity,
                 route: detail,
                 mapImage: mapImage,
-                layout: layout,
-                title: displayTitle,
-                dark: darkCard,
-                includeQRCode: includeQRCode
+                layout: requestedLayout,
+                title: requestedTitle,
+                dark: requestedDark,
+                includeQRCode: requestedQRCode,
+                metrics: metrics
             )
             let renderer = ImageRenderer(content: card)
-            renderer.proposedSize = ProposedViewSize(layout.size)
-            renderer.scale = layout.renderScale
+            renderer.proposedSize = ProposedViewSize(requestedLayout.size)
+            renderer.scale = requestedLayout.renderScale
             guard let image = renderer.uiImage else { throw LocalArchiveError.imageRenderFailed }
+            renderedMetrics = metrics
             renderedImage = image
         } catch {
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, renderToken == generation else { return }
             errorMessage = error.localizedDescription
             renderedImage = nil
         }
@@ -454,71 +526,63 @@ private struct ShareCardView: View {
     let title: String
     let dark: Bool
     let includeQRCode: Bool
+    let metrics: [RunShareMetricValue]
+    private var mapSize: CGSize { layout.mapSize(metricCount: metrics.count) }
 
     private var background: Color { dark ? Color(red: 0.045, green: 0.09, blue: 0.105) : Color(red: 0.975, green: 0.967, blue: 0.945) }
     private var foreground: Color { dark ? Color(red: 0.94, green: 0.96, blue: 0.94) : Color(red: 0.08, green: 0.15, blue: 0.17) }
     private var accent: Color { Color(red: 0.94, green: 0.34, blue: 0.22) }
-    private var tall: Bool { layout == .detailed }
     private var displayTitle: String {
         let value = title.trimmingCharacters(in: .whitespacesAndNewlines)
         return value.isEmpty ? "户外跑步" : value
     }
-    private var thirdMetric: (label: String, value: String, unit: String)? {
-        if let heart = activity.avgHeartRate { return ("平均心率", "\(heart)", "bpm") }
-        if let cadence = activity.avgCadence, cadence > 0 { return ("平均步频", "\(Int(cadence.rounded()))", "步/分") }
-        if let power = activity.avgPower, power > 0 { return ("平均功率", "\(Int(power.rounded()))", "W") }
-        if route.elevationGain > 0 { return ("累计爬升", "\(Int(route.elevationGain.rounded()))", "m") }
-        return nil
-    }
+    private var tall: Bool { layout == .detailed }
 
     var body: some View {
-        ZStack(alignment: .top) {
-            background
-            mapLayer
-                .mask {
-                    LinearGradient(stops: [
-                        .init(color: .clear, location: 0),
-                        .init(color: .clear, location: tall ? 0.10 : 0.13),
-                        .init(color: .black, location: tall ? 0.17 : 0.20),
-                        .init(color: .black, location: tall ? 0.59 : 0.60),
-                        .init(color: .clear, location: tall ? 0.69 : 0.68),
-                        .init(color: .clear, location: 1)
-                    ], startPoint: .top, endPoint: .bottom)
-                }
-            VStack(alignment: .leading, spacing: 0) {
-                HStack {
-                    HStack(spacing: 14) {
-                        Circle().fill(accent).frame(width: 10, height: 10)
-                        Text("RUNNING ARCHIVE").font(.system(size: 22, weight: .semibold)).tracking(3)
+        VStack(spacing: 0) {
+            ZStack(alignment: .topLeading) {
+                mapLayer
+                VStack(alignment: .leading, spacing: 18) {
+                    HStack {
+                        HStack(spacing: 12) {
+                            Circle().fill(accent).frame(width: 8, height: 8)
+                            Text("RUNNING ARCHIVE").font(.system(size: 19, weight: .semibold)).tracking(3)
+                        }
+                        Spacer()
+                        Text(activity.date.formatted(.dateTime.year().month(.twoDigits).day(.twoDigits)))
+                            .font(.system(size: 21, weight: .medium).monospacedDigit())
                     }
-                    Spacer()
-                    Text(activity.date.formatted(.dateTime.year().month(.twoDigits).day(.twoDigits)))
-                        .font(.system(size: 23, weight: .medium).monospacedDigit())
-                        .foregroundStyle(foreground.opacity(0.6))
+                    Text(displayTitle)
+                        .font(.system(size: 49, weight: .semibold))
+                        .lineLimit(2).minimumScaleFactor(0.75)
+                    Text([activity.kind == .race ? "比赛记录" : "户外跑步", activity.city]
+                        .filter { !$0.isEmpty }.joined(separator: " / "))
+                        .font(.system(size: 22, weight: .medium))
                 }
-                .padding(.bottom, tall ? 42 : 33)
-                Text(displayTitle)
-                    .font(.system(size: tall ? 64 : 57, weight: .semibold))
-                    .lineLimit(2).minimumScaleFactor(0.8)
-                HStack(spacing: 12) {
-                    Text(activity.kind == .race ? "比赛记录" : "户外跑步")
-                    if !activity.city.isEmpty { Text("/  \(activity.city)") }
-                }
-                .font(.system(size: 25)).foregroundStyle(foreground.opacity(0.58))
-                .padding(.top, 14)
-                Spacer(minLength: 0)
+                // Text-sized halos preserve readability without covering the map.
+                .shadow(color: background, radius: 3)
+                .shadow(color: background.opacity(0.9), radius: 1)
+                .padding(.horizontal, 48).padding(.top, 54)
+            }
+            .frame(width: mapSize.width, height: mapSize.height)
+
+            VStack(alignment: .leading, spacing: 0) {
                 HStack(alignment: .firstTextBaseline, spacing: 18) {
                     Text(String(format: "%.2f", activity.distanceKm))
-                        .font(.system(size: tall ? 174 : 154, weight: .medium, design: .rounded))
+                        .font(.system(size: tall ? 154 : 136, weight: .medium, design: .rounded))
                         .tracking(-6).lineLimit(1).minimumScaleFactor(0.55)
                     Text("km").font(.system(size: 37, weight: .medium)).foregroundStyle(accent)
                     Spacer(minLength: 0)
                 }
-                .padding(.bottom, tall ? 36 : 26)
-                HStack(alignment: .top, spacing: 24) {
-                    metric("平均配速", activity.pace, "/km")
-                    metric("运动用时", activity.duration, "")
-                    if let thirdMetric { metric(thirdMetric.label, thirdMetric.value, thirdMetric.unit) }
+                .padding(.bottom, tall ? 28 : 22)
+                VStack(alignment: .leading, spacing: 25) {
+                    ForEach(0..<RunShareContent.metricRows(count: metrics.count), id: \.self) { row in
+                        HStack(alignment: .top, spacing: 24) {
+                            ForEach(Array(metrics.dropFirst(row * 3).prefix(3))) { item in
+                                metric(item.metric.title, item.value, item.metric.unit)
+                            }
+                        }
+                    }
                 }
                 .padding(.top, 27)
                 .overlay(alignment: .top) { Rectangle().fill(foreground.opacity(0.18)).frame(height: 1) }
@@ -534,34 +598,33 @@ private struct ShareCardView: View {
                                 .padding(6).background(.white, in: RoundedRectangle(cornerRadius: 6))
                         }
                     } else {
-                        Text("\(activity.date.formatted(.dateTime.month(.twoDigits).day(.twoDigits)))")
+                        Text(activity.date.formatted(.dateTime.month(.twoDigits).day(.twoDigits)))
                             .font(.system(size: 21, weight: .medium)).foregroundStyle(foreground.opacity(0.48))
                     }
                 }
-                .padding(.top, tall ? 48 : 36)
+                .padding(.top, 32)
             }
-            .padding(.horizontal, 66).padding(.top, 60).padding(.bottom, tall ? 66 : 48)
+            .padding(.horizontal, 66)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
         }
         .frame(width: layout.size.width, height: layout.size.height)
-        .clipped().foregroundStyle(foreground)
+        .foregroundStyle(foreground).background(background)
         .environment(\.colorScheme, dark ? .dark : .light)
     }
 
     private var mapLayer: some View {
         Group {
             if let mapImage {
-                Image(uiImage: mapImage).resizable().frame(width: layout.size.width, height: layout.size.height)
+                Image(uiImage: mapImage).resizable()
             } else {
-                ZStack {
-                    background
-                    ShareRoutePreview(coordinates: route.mapCoordinates, color: accent, dark: dark)
-                        .padding(.horizontal, 50)
-                        .frame(height: tall ? 950 : 670)
-                        .position(x: layout.size.width / 2, y: tall ? 720 : 570)
-                }
+                let viewport = ShareLayout.routeViewport(in: mapSize)
+                ShareRoutePreview(coordinates: route.mapCoordinates, color: accent, dark: dark)
+                    .frame(width: viewport.width, height: viewport.height)
+                    .position(x: viewport.midX, y: viewport.midY)
             }
         }
-        .frame(width: layout.size.width, height: layout.size.height)
+        .frame(width: mapSize.width, height: mapSize.height)
+        .clipped()
     }
 
     private func metric(_ label: String, _ value: String, _ unit: String) -> some View {
@@ -586,7 +649,7 @@ private struct ShareRoutePreview: View {
     var body: some View {
         Canvas { context, size in
             guard coordinates.count > 1 else { return }
-            let points = normalizedPoints(coordinates, size: size, inset: 76)
+            let points = normalizedPoints(coordinates, size: size, inset: 0)
             guard points.count > 1 else { return }
 
             var path = Path()
@@ -761,10 +824,10 @@ enum ShareImageGenerator {
     }
 
     private static func makeMapLayout(coordinates: [CLLocationCoordinate2D], size: CGSize) -> MapLayout {
-        let detailed = size.height > size.width * 1.5
-        let fitWidth = Double(size.width) * 0.76
-        let fitHeight = detailed ? 780.0 : 520.0
-        let targetCenterY = detailed ? 720.0 : 570.0
+        let viewport = ShareLayout.routeViewport(in: size)
+        let fitWidth = Double(viewport.width)
+        let fitHeight = Double(viewport.height)
+        let targetCenterY = Double(viewport.midY)
         var zoom = 3
         var worldPoints: [(x: Double, y: Double)] = []
 

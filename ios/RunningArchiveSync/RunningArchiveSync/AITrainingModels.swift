@@ -18,7 +18,7 @@ struct AITrainingProfile: Codable, Equatable {
         targetSeconds = race.targetSeconds
     }
 
-    func validate(now: Date = .now) throws {
+    func validate(now _: Date = .now) throws {
         guard !goal.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               goal.count <= 1000, !availableDays.isEmpty,
               Set(availableDays).count == availableDays.count,
@@ -34,9 +34,14 @@ struct AITrainingProfile: Codable, Equatable {
         if let seconds = targetSeconds, !seconds.isFinite || !(1...604800).contains(seconds) || targetDistanceKm == nil {
             throw AITrainingError.invalid("目标成绩需要同时设置目标距离。")
         }
-        if let date = targetDate, Calendar.current.startOfDay(for: date) < Calendar.current.startOfDay(for: now) {
-            throw AITrainingError.invalid("目标日期已过去，请更新目标。")
-        }
+        // A saved target remains context after its date passes. It neither proves participation
+        // nor blocks the next plan; session dates are validated against the future plan window.
+    }
+
+    /// An explicit dated distance goal is a calendar event, independent of weekly availability.
+    func raceDayKey(calendar: Calendar) -> String? {
+        guard let date = targetDate, let km = targetDistanceKm, km.isFinite, km > 0 else { return nil }
+        return AIDate.key(date, calendar: calendar)
     }
 
     static func targetTime(_ text: String) -> Double? {
@@ -132,6 +137,24 @@ struct AITrainingAdjustment: Codable, Equatable {
     var evidence_ids: [String]
 }
 
+struct AITrainingBrief: Codable, Equatable {
+    var focus: String
+    var observations: [String]
+    var actions: [String]
+
+    func validate() throws {
+        let texts = [focus] + observations + actions
+        guard !focus.isEmpty, focus.count <= 60,
+              (1...3).contains(observations.count), (1...3).contains(actions.count),
+              texts.allSatisfy({ !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && $0.count <= 90 && !$0.contains("\n") }),
+              !texts.contains(where: { text in
+                  ["whole_activity", "fullEffortConfirmed", "minutesPerDay", "longRunDay", "evidence_ids", "null", "schema_version"].contains { text.contains($0) }
+              }) else {
+            throw AITrainingError.invalid("训练解读过长或包含内部字段，请重新生成；原计划已保留。")
+        }
+    }
+}
+
 struct AITrainingPlan: Codable, Equatable {
     var schema_version: Int
     var stage: String
@@ -141,8 +164,10 @@ struct AITrainingPlan: Codable, Equatable {
     var adjustments: [AITrainingAdjustment]
     var limitations: [String]
     var feedback_review: [AITrainingFeedbackReview]? = nil
+    var brief: AITrainingBrief? = nil
 
-    func validate(profile: AITrainingProfile, start: Date, evidenceIDs: Set<String>, calendar: Calendar) throws {
+    func validate(profile: AITrainingProfile, start: Date, evidenceIDs: Set<String>, calendar: Calendar,
+                  fixedSessions: [AITrainingSession] = []) throws {
         guard (1...2).contains(schema_version), !stage.isEmpty, !summary.isEmpty, sessions.count == 7 else {
             throw AITrainingError.invalid("模型返回的计划结构不完整，原计划已保留。")
         }
@@ -150,11 +175,22 @@ struct AITrainingPlan: Codable, Equatable {
         guard sessions.map(\.date).sorted() == expected.sorted() else {
             throw AITrainingError.invalid("模型返回的日期不符合未来七天窗口，原计划已保留。")
         }
+        let fixedByDate = Dictionary(fixedSessions.map { ($0.date, $0) }, uniquingKeysWith: { _, last in last })
+        guard fixedByDate.count == fixedSessions.count, Set(fixedByDate.keys).isSubset(of: Set(expected)) else {
+            throw AITrainingError.invalid("固定课程日期无效，请重新整理安排。")
+        }
         for session in sessions {
+            let fixed = fixedByDate[session.date]
+            let isFixed = fixed == session
+            guard fixed == nil || isFixed else { throw AITrainingError.invalid("新计划改变了固定课程，原安排已保留。") }
+            let targetRace = !isFixed && session.date == profile.raceDayKey(calendar: calendar)
+            if targetRace && (session.kind != .race || session.distance_km != profile.targetDistanceKm) {
+                throw AITrainingError.invalid("目标比赛日必须安排对应距离的比赛，不能替换为休息或普通训练；原计划已保留。")
+            }
             guard let date = AIDate.parse(session.date, calendar: calendar),
                   session.duration_minutes.isFinite, session.duration_minutes >= 0,
                   !session.purpose.isEmpty, !session.intensity.isEmpty,
-                  Set(session.evidence_ids).isSubset(of: evidenceIDs) else {
+                  (isFixed || Set(session.evidence_ids).isSubset(of: evidenceIDs)) else {
                 throw AITrainingError.invalid("模型返回的训练字段或依据无效，原计划已保留。")
             }
             if let km = session.distance_km, !km.isFinite || km < 0 || km > 300 {
@@ -174,15 +210,25 @@ struct AITrainingPlan: Codable, Equatable {
             } else {
                 let day = AIDate.weekday(date, calendar: calendar)
                 let limit = day == profile.longRunDay ? profile.longRunMinutes : profile.minutesPerDay
-                guard profile.availableDays.contains(day), session.duration_minutes > 0,
-                      session.duration_minutes <= limit else {
+                guard (targetRace || isFixed || profile.availableDays.contains(day)), session.duration_minutes > 0,
+                      session.duration_minutes <= (targetRace || isFixed ? 10080 : limit) else {
                     throw AITrainingError.invalid("训练日期或时长不符合你的设置，原计划已保留。")
                 }
                 if schema_version == 2 || session.workout != nil {
                     guard session.workout != nil, session.steps.isEmpty, paces[0] == nil else {
                         throw AITrainingError.invalid("新计划必须使用明确分段，不能同时提供另一套步骤或配速。")
                     }
-                    _ = try session.resolvedWorkout()
+                    let workout = try session.resolvedWorkout()
+                    if targetRace {
+                        let work = workout.blocks.flatMap { block in
+                            block.steps.filter { $0.purpose == .work }.map { ($0.step, block.repetitions) }
+                        }
+                        let meters = work.reduce(0.0) { $0 + $1.0.value * Double($1.1) }
+                        guard work.allSatisfy({ $0.0.goal == .distance }),
+                              abs(meters - (profile.targetDistanceKm ?? 0) * 1000) <= 1 else {
+                            throw AITrainingError.invalid("比赛主体分段必须覆盖目标距离，原计划已保留。")
+                        }
+                    }
                 } else {
                     guard !session.steps.isEmpty,
                       session.steps.allSatisfy({ $0.minutes.isFinite && $0.minutes > 0 && !$0.instructions.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }),
@@ -203,7 +249,7 @@ struct AITrainingPlan: Codable, Equatable {
 // Decode saved v1/v2 revisions while accepting fresh plans without the legacy adjustments field.
 extension AITrainingPlan {
     private enum CodingKeys: String, CodingKey {
-        case schema_version, stage, summary, run_review, sessions, adjustments, limitations, feedback_review
+        case schema_version, stage, summary, run_review, sessions, adjustments, limitations, feedback_review, brief
     }
 
     init(from decoder: Decoder) throws {
@@ -216,6 +262,7 @@ extension AITrainingPlan {
         adjustments = try values.decodeIfPresent([AITrainingAdjustment].self, forKey: .adjustments) ?? []
         limitations = try values.decode([String].self, forKey: .limitations)
         feedback_review = try values.decodeIfPresent([AITrainingFeedbackReview].self, forKey: .feedback_review)
+        brief = try values.decodeIfPresent(AITrainingBrief.self, forKey: .brief)
     }
 }
 
@@ -259,6 +306,15 @@ struct AIPlanRevision: Codable, Identifiable {
     var analysisContext: TrainingAnalysisContext? = nil
     var feedbackContext: [RunSubjectiveFeedback]? = nil
     var profileContext: AITrainingProfile? = nil
+    var fixedScheduleContext: AIFixedScheduleContext? = nil
+}
+
+/// A reusable local course carries structure, never the source activity's evidence or completion.
+struct CourseTemplate: Codable, Identifiable, Equatable {
+    var id = UUID().uuidString
+    var name: String
+    var session: AITrainingSession
+    var updatedAt: Date
 }
 
 struct AITrainingDiskState: Codable {
@@ -273,16 +329,135 @@ struct AITrainingDiskState: Codable {
     var lastError: String? = nil
     var manualOverrides: [AITrainingSessionOverride]? = nil
     var associations: [TrainingSessionAssociation]? = nil
+    var courseTemplates: [CourseTemplate]? = nil
 }
 
 extension AITrainingPlan {
-    func validateAnalysis(_ context: TrainingAnalysisContext?) throws {
+    func validateAnalysis(_ context: TrainingAnalysisContext?, fixedSessions: [AITrainingSession] = []) throws {
+        let generated = sessions.filter { !fixedSessions.contains($0) }
         if context?.hasPaceCalibration != true,
-           sessions.contains(where: { $0.pace_seconds_per_km_min != nil || $0.pace_seconds_per_km_max != nil || $0.workout?.hasPace == true }) {
+           generated.contains(where: { $0.pace_seconds_per_km_min != nil || $0.pace_seconds_per_km_max != nil || $0.workout?.hasPace == true }) {
             throw AITrainingError.invalid("缺少近期能力标定，模型仍返回精确配速；原计划已保留，请重试。")
         }
-        if sessions.contains(where: { $0.workout?.allSteps.contains(where: { $0.heart_rate_min != nil || $0.heart_rate_max != nil }) == true }) {
+        if generated.contains(where: { $0.workout?.allSteps.contains(where: { $0.heart_rate_min != nil || $0.heart_rate_max != nil }) == true }) {
             throw AITrainingError.invalid("模型返回了尚未支持自动标定的精确心率目标，原计划已保留；如有需要可手动设置提醒。")
         }
+    }
+}
+
+extension AITrainingPlan {
+    /// Fresh output has a bounded reading layer; old revisions remain fully decodable.
+    func validatePresentation(fixedSessions: [AITrainingSession] = []) throws {
+        guard let brief, stage.count <= 24 else {
+            throw AITrainingError.invalid("模型未返回简明训练解读，请重新生成；原计划已保留。")
+        }
+        try brief.validate()
+        guard sessions.filter({ !fixedSessions.contains($0) }).allSatisfy({ $0.purpose.count <= 90 && $0.intensity.count <= 60 &&
+            ($0.workout?.allSteps.allSatisfy { $0.instructions.count <= 100 } ?? true) }) else {
+            throw AITrainingError.invalid("课程说明过长，请重新生成；原计划已保留。")
+        }
+    }
+}
+
+
+/// Only courses near this planning window constrain the next request. Completion evidence stays local.
+struct AIFixedScheduleContext: Codable, Equatable {
+    var sessions: [AITrainingSession] = []
+    var nearby: [AITrainingSession] = []
+
+    init(sessions: [AITrainingSession] = [], nearby: [AITrainingSession] = []) {
+        self.sessions = sessions; self.nearby = nearby
+    }
+
+    init(state: AITrainingDiskState, start: Date, now: Date, calendar: Calendar) throws {
+        let today = calendar.startOfDay(for: now)
+        let end = calendar.date(byAdding: .day, value: 6, to: start)!
+        let lower = max(today, calendar.date(byAdding: .day, value: -1, to: start)!)
+        let upper = calendar.date(byAdding: .day, value: 1, to: end)!
+        var byDay = (state.manualOverrides ?? []).reduce(into: [String: AITrainingSession]()) { $0[$1.session.date] = $1.session }
+        // A confirmed snapshot is protected even if a future date was explicitly selected.
+        for completed in state.completed where completed.confirmedAt != nil { byDay[completed.id] = completed.session }
+        for session in byDay.values.sorted(by: { $0.date < $1.date }) {
+            guard let date = AIDate.parse(session.date, calendar: calendar), date >= lower, date <= upper else { continue }
+            guard !session.purpose.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  !session.intensity.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw AITrainingError.invalid("固定课程缺少目的或强度，请先检查这一天的安排。")
+            }
+            if session.kind == .rest {
+                guard session.duration_minutes == 0, session.workout == nil, session.steps.isEmpty,
+                      (session.distance_km ?? 0) == 0,
+                      session.pace_seconds_per_km_min == nil, session.pace_seconds_per_km_max == nil else {
+                    throw AITrainingError.invalid("固定休息日包含训练内容，请先检查安排。")
+                }
+            } else { _ = try session.resolvedWorkout() }
+            if date >= start && date <= end { sessions.append(session) }
+            else { nearby.append(session) }
+        }
+    }
+
+    var requestSessions: [AITrainingSession] { sessions.map(Self.withoutEvidence) }
+    var requestNearby: [AITrainingSession] { nearby.map(Self.withoutEvidence) }
+    private static func withoutEvidence(_ original: AITrainingSession) -> AITrainingSession {
+        var value = original; value.evidence_ids = []; return value
+    }
+}
+
+extension AITrainingPlan {
+    /// The model must acknowledge the executable constraint; local text and identity remain authoritative.
+    func preservingFixedSchedule(_ context: AIFixedScheduleContext) throws -> Self {
+        let dates = Set(sessions.map(\.date))
+        guard sessions.count == 7, dates.count == 7,
+              Set(context.sessions.map(\.date)).count == context.sessions.count,
+              context.sessions.allSatisfy({ dates.contains($0.date) }) else {
+            throw AITrainingError.invalid("新计划日期或固定课程不完整，原安排已保留。")
+        }
+        let fixed = Dictionary(uniqueKeysWithValues: context.sessions.map { ($0.date, $0) })
+        var result = self
+        result.sessions = try sessions.map { generated in
+            guard let original = fixed[generated.date] else { return generated }
+            guard Self.sameExecution(generated, original) else {
+                throw AITrainingError.invalid("新计划未遵守 \(original.date) 的固定课程，原安排已保留，请重试。")
+            }
+            return original
+        }
+        return result
+    }
+
+    /// This is a scheduling guard for key courses, not a physiological load or recovery score.
+    func validateScheduleSpacing(_ context: AIFixedScheduleContext, calendar: Calendar) throws -> [String] {
+        let fixed = Set((context.sessions + context.nearby).map(\.date))
+        let ordered = (sessions + context.nearby).sorted { $0.date < $1.date }
+        var notices: [String] = []
+        func isKey(_ session: AITrainingSession) -> Bool {
+            [.long, .tempo, .intervals, .race].contains(session.kind)
+        }
+        for (a, b) in zip(ordered, ordered.dropFirst()) where isKey(a) && isKey(b) {
+            guard let start = AIDate.parse(a.date, calendar: calendar),
+                  let end = AIDate.parse(b.date, calendar: calendar),
+                  calendar.dateComponents([.day], from: start, to: end).day == 1 else { continue }
+            if fixed.contains(a.date) && fixed.contains(b.date) {
+                notices.append("\(a.date) 与 \(b.date) 均有固定关键课程，本次保留你的安排。")
+            } else {
+                throw AITrainingError.invalid("\(a.date) 与 \(b.date) 连续安排了关键课程，请重新生成；固定课程和原计划已保留。")
+            }
+        }
+        return notices
+    }
+
+    private static func sameExecution(_ a: AITrainingSession, _ b: AITrainingSession) -> Bool {
+        guard a.date == b.date, a.kind == b.kind,
+              abs(a.duration_minutes - b.duration_minutes) * 60 <= 1,
+              a.distance_km == b.distance_km,
+              a.pace_seconds_per_km_min == b.pace_seconds_per_km_min,
+              a.pace_seconds_per_km_max == b.pace_seconds_per_km_max else { return false }
+        func executable(_ value: RunWorkoutStructure?) -> RunWorkoutStructure? {
+            guard var value else { return nil }
+            value.warmup.instructions = ""; value.cooldown.instructions = ""
+            for block in value.blocks.indices {
+                for step in value.blocks[block].steps.indices { value.blocks[block].steps[step].step.instructions = "" }
+            }
+            return value
+        }
+        return executable(a.workout) == executable(b.workout) && a.steps == b.steps
     }
 }

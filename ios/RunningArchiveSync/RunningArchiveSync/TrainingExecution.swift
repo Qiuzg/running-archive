@@ -18,7 +18,7 @@ extension AITrainingDiskState {
         completed.contains { $0.session == session && $0.confirmedAt != nil }
     }
     var completedCurrentDates: Set<String> {
-        Set((effectiveRevision?.plan.sessions ?? []).filter { isCompleted($0) }.map(\.date))
+        Set(scheduledSessions.filter { isCompleted($0) }.map(\.date))
     }
     /// Old date-only checkmarks become review candidates; retain their original plan snapshots.
     @discardableResult mutating func migrateCompletionEvidence() -> Bool {
@@ -41,7 +41,7 @@ extension AITrainingDiskState {
         let before = associations ?? []
         let completedBefore = completed.count
         var entries = before
-        for session in effectiveRevision?.plan.sessions ?? [] where session.kind != .rest {
+        for session in scheduledSessions where session.kind != .rest {
             if !entries.contains(where: { $0.session == session }) { entries.append(.init(session: session)) }
         }
         for i in entries.indices {

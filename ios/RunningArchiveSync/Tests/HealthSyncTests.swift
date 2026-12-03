@@ -19,12 +19,12 @@ import Foundation
         defaults.set("https://example.test/run", forKey: "serverURL")
         defaults.set(["done"], forKey: "syncedWorkoutIDs")
         defaults.set(true, forKey: "heartRateCondensedSeriesResyncV2")
-        var uploads: [String] = [], reads = 0, concurrent = 0, maxConcurrent = 0
+        var uploads: [String] = [], reads = 0, authorizations = 0, concurrent = 0, maxConcurrent = 0
         var fail = false, wrongAck = false, missing = false, tokenSaved = "", failSave = false
         var hook: (() -> Void)?
         var held: CheckedContinuation<Void, Never>?
         var holdNext = false
-        let deps = HealthSyncDependencies(authorize: {}, previews: { reads += 1; return all }, payload: { id in
+        let deps = HealthSyncDependencies(authorize: { authorizations += 1 }, previews: { reads += 1; return all }, payload: { id in
             if missing { return nil }
             return WorkoutPayload(id: id, name: "run", startDate: time, distanceKm: 5, durationSeconds: 1800, city: "", avgHeartRate: 140, maxHeartRate: 160, avgCadence: nil, avgPower: nil, routePoints: [], heartRateSamples: [], runningSpeedSamples: nil, intervals: nil)
         }, upload: { payload, url, token in
@@ -39,10 +39,12 @@ import Foundation
         let store = HealthSyncViewModel(defaults: defaults, token: "test-only", dependencies: deps, now: { time })
         store.requestAutomaticCheck()
         await store.finishForTest()
-        check(reads == 0, "no automatic work in background")
+        check(reads == 0 && authorizations == 0, "no automatic work or authorization in background")
         store.setForeground(true)
         await store.finishForTest()
         check(uploads == ["recent"], "first automatic pass uploads only unsynced last seven days")
+        check(authorizations == 1, "foreground cold start requests HealthKit authorization without manual action")
+        check(store.nextAutomaticCheck == time.addingTimeInterval(60), "successful upload arms the next foreground check")
         check(store.previews.map(\.id) == ["old"], "older history remains available manually")
         check(store.lastSuccess == time, "successful acknowledgement publishes persisted timestamp")
         let before = reads
@@ -104,15 +106,32 @@ import Foundation
         relaunched.networkRecovered()
         await relaunched.finishForTest()
         check(!relaunched.previews.contains { $0.id == "retry" }, "network recovery retries pending failure")
+        all.append(preview("manual-queued-old", age: 20*86400))
+        await relaunched.authorizeAndRefresh()
+        relaunched.selectedIDs = ["manual-queued-old"]
         all.append(preview("held", age: 3*86400))
         holdNext = true
         relaunched.requestAutomaticCheck(changed: true)
         while held == nil { await Task.yield() }
         for _ in 0..<10 { relaunched.requestAutomaticCheck(changed: true) }
-        await relaunched.syncSelected()
+        let manualWhileHeld = Task { await relaunched.syncSelected() }
+        await Task.yield()
         held?.resume(); held = nil
+        await manualWhileHeld.value
         await relaunched.finishForTest()
         check(maxConcurrent == 1 && uploads.filter { $0 == "held" }.count == 1, "automatic/manual races share one upload lane")
+        check(uploads.contains("manual-queued-old"), "manual selection made during automatic upload waits and is not discarded")
+        all.append(preview("held-authorize", age: 3*86400))
+        holdNext = true
+        relaunched.requestAutomaticCheck(changed: true)
+        while held == nil { await Task.yield() }
+        let beforeQueuedAuthorization = authorizations
+        let authorizeWhileHeld = Task { await relaunched.authorizeAndRefresh() }
+        await Task.yield()
+        held?.resume(); held = nil
+        await authorizeWhileHeld.value
+        await relaunched.finishForTest()
+        check(authorizations == beforeQueuedAuthorization + 1, "manual authorization request waits for active upload instead of disappearing")
         all += [preview("stop-a", age: 2*86400), preview("stop-b", age: 3*86400)]
         hook = { relaunched.setAutomaticEnabled(false) }
         relaunched.requestAutomaticCheck(changed: true)
@@ -152,6 +171,107 @@ import Foundation
         for endpoint in endpoints { check((try? SyncAPI.endpoint(baseURL: endpoint)) == nil, "reject unsafe/ambiguous endpoint \(endpoint)") }
         check((try? SyncAPI.endpoint(baseURL: "https://example.test/run/"))?.path == "/run/api/sync/apple-workouts", "base path retained")
         check((try? SyncAPI.endpoint(baseURL: "http://localhost:8000"))?.scheme == "http", "localhost development supported")
+        await checkScheduledPolling()
         print("PASS: \(checks) automatic sync checks; no live server requests")
     }
+
+    static func checkScheduledPolling() async {
+        let suite = "sync-polling-\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set("https://example.test", forKey: "serverURL")
+        defaults.set(true, forKey: "heartRateCondensedSeriesResyncV2")
+        let clock = SyncTestClock()
+        var all: [WorkoutPreview] = [], uploads: [String] = []
+        var authorizations = 0, reads = 0, failAuthorization = false
+        let dependencies = HealthSyncDependencies(authorize: {
+            authorizations += 1
+            if failAuthorization { throw URLError(.notConnectedToInternet) }
+        }, previews: { reads += 1; return all }, payload: { id in
+            WorkoutPayload(id: id, name: "run", startDate: clock.time.addingTimeInterval(-7200),
+                distanceKm: 5, durationSeconds: 1800, city: "", avgHeartRate: nil, maxHeartRate: nil,
+                avgCadence: nil, avgPower: nil, routePoints: [], heartRateSamples: [], runningSpeedSamples: nil, intervals: nil)
+        }, upload: { payload, _, _ in
+            uploads.append(payload.id)
+            return SyncResponse(synced: [SyncResult(id: payload.id, status: "created", routePoints: 0)])
+        }, saveToken: { _ in })
+        let store = HealthSyncViewModel(defaults: defaults, token: "test-only", dependencies: dependencies,
+            now: { clock.time }, sleep: { try await clock.sleep($0) })
+        check(store.nextAutomaticCheck == nil, "cold store has no background wake")
+        store.setForeground(true)
+        await store.finishForTest()
+        await clock.settle()
+        check(authorizations == 1 && reads == 1 && uploads.isEmpty, "empty foreground launch authorizes and checks automatically")
+        store.setForeground(true)
+        await store.finishForTest()
+        check(reads == 1, "repeated active-state delivery respects the normal check interval")
+        check(store.nextAutomaticCheck == clock.time.addingTimeInterval(60), "empty successful check keeps polling armed")
+        check(!store.automaticStatus.contains("权限"), "empty HealthKit result does not claim denied authorization")
+        all = [WorkoutPreview(id: "arrived-later", date: clock.time.addingTimeInterval(-7200), distanceKm: 5,
+            duration: 1800, avgHeartRate: nil, maxHeartRate: nil, avgPower: nil)]
+        await clock.advance(by: 60)
+        await store.finishForTest()
+        check(uploads == ["arrived-later"] && reads == 2, "idle timer discovers late workout without a notification or manual action")
+        check(authorizations == 1, "periodic polling does not repeat authorization in the same process")
+        check(store.pendingAutomaticCount == 0 && store.lastSuccess == clock.time, "acknowledged upload clears automatic pending count")
+        let beforeBackground = reads
+        store.setForeground(false)
+        await clock.advance(by: 60)
+        check(reads == beforeBackground && store.nextAutomaticCheck == nil, "background transition cancels all foreground polling")
+        store.setForeground(true)
+        await store.finishForTest()
+        check(reads == beforeBackground + 1 && authorizations == 1, "foreground return checks immediately without repeated authorization")
+        store.setAutomaticEnabled(false)
+        await clock.settle()
+        check(store.nextAutomaticCheck == nil && store.automaticStatus == "自动同步已关闭", "disabled automatic sync publishes no next wake")
+
+        // A thrown authorization request is retryable; an empty successful read is not treated as denial.
+        failAuthorization = true
+        let cutoffKey = "automaticWorkoutSyncStart." + (try! SyncAPI.endpoint(baseURL: "https://example.test").absoluteString)
+        defaults.removeObject(forKey: cutoffKey)
+        let retry = HealthSyncViewModel(defaults: defaults, token: "test-only", dependencies: dependencies,
+            now: { clock.time }, sleep: { try await clock.sleep($0) })
+        retry.setAutomaticEnabled(true)
+        retry.setForeground(true)
+        await retry.finishForTest()
+        await clock.settle()
+        let failedAuthorizations = authorizations
+        check(retry.errorDetails != nil && retry.nextAutomaticCheck == clock.time.addingTimeInterval(60), "authorization failure arms bounded automatic retry")
+        check(defaults.object(forKey: cutoffKey) as? Date == Calendar.current.date(byAdding: .day, value: -7, to: clock.time), "initial automatic lower bound remains durable even when authorization fails")
+        failAuthorization = false
+        await clock.advance(by: 60)
+        await retry.finishForTest()
+        check(authorizations == failedAuthorizations + 1 && retry.errorDetails == nil, "timer retries a failed authorization without a manual button")
+        retry.setAutomaticEnabled(false)
+        await clock.settle()
+    }
+
+}
+
+
+@MainActor
+private final class SyncTestClock {
+    var time = Date(timeIntervalSince1970: 1_790_000_000)
+    private var sleepers: [UUID: (Date, CheckedContinuation<Void, Error>)] = [:]
+
+    func sleep(_ seconds: TimeInterval) async throws {
+        let id = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                if Task.isCancelled { continuation.resume(throwing: CancellationError()); return }
+                sleepers[id] = (time.addingTimeInterval(seconds), continuation)
+            }
+        } onCancel: {
+            Task { @MainActor in self.sleepers.removeValue(forKey: id)?.1.resume(throwing: CancellationError()) }
+        }
+    }
+
+    func advance(by seconds: TimeInterval) async {
+        time.addTimeInterval(seconds)
+        let ready = sleepers.filter { $0.value.0 <= time }.map(\.key)
+        for id in ready { sleepers.removeValue(forKey: id)?.1.resume() }
+        await settle()
+    }
+
+    func settle() async { for _ in 0..<30 { await Task.yield() } }
 }

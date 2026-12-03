@@ -24,6 +24,7 @@ struct DashboardView: View {
     @EnvironmentObject private var store: ArchiveStore
     @Environment(\.colorScheme) private var colorScheme
     @State private var mapFocusRequest = 0
+    @State private var showingRouteExplorer = false
 
     var body: some View {
         NavigationStack {
@@ -36,7 +37,11 @@ struct DashboardView: View {
             .navigationDestination(for: ArchiveActivity.self) { activity in
                 ActivityDetailView(activity: activity)
             }
+            .fullScreenCover(isPresented: $showingRouteExplorer) { RouteAtlasExplorerView() }
             .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("路线档案", systemImage: "map") { showingRouteExplorer = true }
+                }
                 ToolbarItem(placement: .topBarTrailing) { ThemeToggleButton() }
             }
         }
@@ -114,7 +119,7 @@ struct DashboardView: View {
                     Text("我的跑步档案")
                         .font(.caption.weight(.bold))
                         .foregroundStyle(.secondary)
-                    Text(store.summary.map { "\(Int($0.totalDistanceKm)) km" } ?? "-- km")
+                    Text(store.statisticsSummary.map { "\(Int($0.totalDistanceKm)) km" } ?? "-- km")
                         .font(.system(size: 28, weight: .black, design: .rounded))
                         .monospacedDigit()
                         .foregroundStyle(RunTheme.ink)
@@ -125,9 +130,9 @@ struct DashboardView: View {
                     .foregroundStyle(.secondary)
             }
             HStack(spacing: 6) {
-                AtlasHeroMetric(label: "今年", value: store.summary.map { "\(Int($0.yearlyDistanceKm)) km" } ?? "--", accent: RunTheme.route)
-                AtlasHeroMetric(label: "全马 PB", value: store.summary?.marathonPb ?? "--", accent: RunTheme.mint)
-                AtlasHeroMetric(label: "半马 PB", value: store.summary?.halfMarathonPb ?? "--", accent: RunTheme.accent)
+                AtlasHeroMetric(label: "今年", value: store.statisticsSummary.map { "\(Int($0.yearlyDistanceKm)) km" } ?? "--", accent: RunTheme.route)
+                AtlasHeroMetric(label: "全马 PB", value: store.statisticsSummary?.marathonPb ?? "--", accent: RunTheme.mint)
+                AtlasHeroMetric(label: "半马 PB", value: store.statisticsSummary?.halfMarathonPb ?? "--", accent: RunTheme.accent)
             }
         }
         .padding(16)
@@ -480,11 +485,11 @@ struct SummaryCollectionView: View {
     @State private var showingYearShare = false
 
     private var years: [Int] {
-        Array(Set(store.activities.map { Calendar.current.component(.year, from: $0.date) })).sorted(by: >)
+        Array(Set(store.statisticsActivities.map { Calendar.current.component(.year, from: $0.date) })).sorted(by: >)
     }
 
     private var yearActivities: [ArchiveActivity] {
-        store.activities.filter { Calendar.current.component(.year, from: $0.date) == selectedYear }
+        store.statisticsActivities.filter { Calendar.current.component(.year, from: $0.date) == selectedYear }
     }
 
     private var monthlyTotals: [Double] {
@@ -495,22 +500,29 @@ struct SummaryCollectionView: View {
     }
 
     private var yearDistance: Double { monthlyTotals.reduce(0, +) }
-    private var totalDistance: Double { store.summary?.totalDistanceKm ?? store.activities.reduce(0) { $0 + $1.distanceKm } }
+    private var totalDistance: Double { store.statisticsSummary?.totalDistanceKm ?? store.statisticsActivities.reduce(0) { $0 + $1.distanceKm } }
     private var routeEntries: [ArchiveActivity] {
-        store.activities.filter { store.routeSummary(id: $0.routeId) != nil && $0.distanceKm >= 10 }
+        store.statisticsActivities.filter { store.routeSummary(id: $0.routeId) != nil && $0.distanceKm >= 10 }
             .sorted { $0.date > $1.date }
     }
     private var routeTotalDistance: Double { routeEntries.reduce(0) { $0 + $1.distanceKm } }
     private var routeMarathonCount: Int { routeEntries.filter { $0.kind == .race && (41.0...44.0).contains($0.distanceKm) }.count }
     private var routeHalfCount: Int { routeEntries.filter { $0.kind == .race && (20.0...23.0).contains($0.distanceKm) }.count }
     private var routeRunCount: Int { routeEntries.count - routeMarathonCount - routeHalfCount }
-    private var report: YearlyReport { YearlyReport(year: selectedYear, activities: store.activities) }
+    private var report: YearlyReport { YearlyReport(year: selectedYear, activities: store.statisticsActivities) }
 
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     annualOverview
+                    NavigationLink { YearTrainingCalendarView(year: selectedYear, activities: store.statisticsActivities) } label: {
+                        HStack {
+                            Label("全年跑步日历", systemImage: "calendar")
+                            Spacer()
+                            Image(systemName: "chevron.right").font(.caption)
+                        }.font(.subheadline).nativeCard()
+                    }.buttonStyle(.plain)
                     TrainingAnalysisEntry()
                     routeCollection
                     if let status = store.routeScanStatus {
@@ -545,7 +557,7 @@ struct SummaryCollectionView: View {
             .navigationDestination(for: ArchiveActivity.self) { ActivityDetailView(activity: $0) }
             .navigationDestination(for: ArchiveMonthRoute.self) { MonthlyReviewView(month: $0.month) }
             .onAppear { selectAvailableYear() }
-            .onChange(of: store.activities.count) { _, _ in selectAvailableYear() }
+            .onChange(of: store.statisticsActivities.count) { _, _ in selectAvailableYear() }
             .refreshable { await RunningArchiveRuntime.shared.refresh(authorize: true, force: true) }
             .confirmationDialog("长距离路线分享配色", isPresented: $showingAtlasStyle, titleVisibility: .visible) {
                 Button("浅色路线图") { exportAtlas(dark: false) }
@@ -946,49 +958,181 @@ struct ActivityListView: View {
     @EnvironmentObject private var store: ArchiveStore
     @State private var selectedYear: Int?
     @State private var initializedYear = false
+    @State private var recordFilter = ActivityRecordFilter()
+    @State private var showingFilters = false
     private var years: [Int] { Array(Set(store.activities.map { Calendar.current.component(.year, from: $0.date) })).sorted(by: >) }
-    private var filtered: [ArchiveActivity] {
-        store.activities.filter { selectedYear == nil || Calendar.current.component(.year, from: $0.date) == selectedYear }.sorted { $0.date > $1.date }
+    private var filterSummary: String {
+        var parts: [String] = []
+        if let start = recordFilter.startDate, let end = recordFilter.endDate {
+            parts.append(start.formatted(.dateTime.year().month().day()) + "–" + end.formatted(.dateTime.year().month().day()))
+        }
+        if recordFilter.minimumKilometers != nil || recordFilter.maximumKilometers != nil {
+            parts.append(rangeDescription(recordFilter.minimumKilometers, recordFilter.maximumKilometers, unit: "km"))
+        }
+        if recordFilter.minimumMinutes != nil || recordFilter.maximumMinutes != nil {
+            parts.append(rangeDescription(recordFilter.minimumMinutes, recordFilter.maximumMinutes, unit: "分钟"))
+        }
+        return parts.joined(separator: " · ")
     }
-    private var months: [Int] {
-        Array(Set(filtered.map { Calendar.current.component(.year, from: $0.date) * 100 + Calendar.current.component(.month, from: $0.date) })).sorted(by: >)
+    private func rangeDescription(_ minimum: Double?, _ maximum: Double?, unit: String) -> String {
+        if let minimum, let maximum { return String(format: "%g–%g %@", minimum, maximum, unit) }
+        if let minimum { return String(format: "≥%g %@", minimum, unit) }
+        return String(format: "≤%g %@", maximum ?? 0, unit)
     }
-    private func records(_ month: Int) -> [ArchiveActivity] {
-        filtered.filter { Calendar.current.component(.year, from: $0.date) * 100 + Calendar.current.component(.month, from: $0.date) == month }
+    private func clearFilters() {
+        recordFilter = ActivityRecordFilter(); selectedYear = nil; initializedYear = true
     }
     var body: some View {
+        let listing = ActivityRecordListing(activities: store.activities, filter: recordFilter, year: selectedYear)
         List {
-            if filtered.isEmpty {
-                ContentUnavailableView("暂无跑步记录", systemImage: "figure.run", description: Text("授权健康数据后，在这里回顾每一次跑步。"))
+            if !store.activities.isEmpty {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("\(listing.count) 条记录").font(.subheadline.weight(.semibold))
+                    if recordFilter.isActive { Text(filterSummary).font(.caption).foregroundStyle(.secondary) }
+                    else { Text("按时间倒序").font(.caption).foregroundStyle(.secondary) }
+                }.listRowBackground(Color.clear)
+            }
+            if listing.count == 0 {
+                ContentUnavailableView {
+                    Label(store.activities.isEmpty ? "暂无跑步记录" : "没有符合条件的记录", systemImage: store.activities.isEmpty ? "figure.run" : "line.3.horizontal.decrease.circle")
+                } description: {
+                    Text(store.activities.isEmpty ? "授权健康数据后，在这里回顾每一次跑步。" : "年份、日期、距离和用时条件共同生效。可以放宽范围或清除条件。")
+                } actions: {
+                    if !store.activities.isEmpty { Button("清除全部筛选") { clearFilters() } }
+                }
                     .listRowBackground(Color.clear)
             }
-            ForEach(months, id: \.self) { month in
-                let runs = records(month)
+            ForEach(listing.months) { month in
                 Section {
-                    ForEach(runs) { activity in
+                    ForEach(month.activities) { activity in
                         NavigationLink(value: activity) { ActivityLogCard(activity: activity, route: store.routeSummary(id: activity.routeId)) }
                     }
                 } header: {
                     HStack {
-                        Text(selectedYear == nil ? "\(month / 100) 年 \(month % 100) 月" : "\(month % 100) 月")
+                        Text(selectedYear == nil ? "\(String(month.key / 100)) 年 \(month.key % 100) 月" : "\(month.key % 100) 月")
                         Spacer()
-                        Text(String(format: "\(runs.count) 次 · %.1f km", runs.reduce(0) { $0 + $1.distanceKm })).font(.caption)
+                        Text(String(format: "\(month.activities.count) 次 · %.1f km", month.kilometers)).font(.caption)
                     }.textCase(nil)
                 }
             }
         }
         .listStyle(.insetGrouped).navigationTitle("记录").navigationBarTitleDisplayMode(.large)
-        .toolbar { ToolbarItem(placement: .topBarTrailing) {
-            Menu {
-                Button("所有年份") { selectedYear = nil; initializedYear = true }
-                ForEach(years, id: \.self) { year in Button(String(year)) { selectedYear = year; initializedYear = true } }
-            } label: { Text(selectedYear.map(String.init) ?? "所有年份") }
-        } }
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Menu {
+                    Button("所有年份") { selectedYear = nil; initializedYear = true }
+                    ForEach(years, id: \.self) { year in Button(String(year)) { selectedYear = year; initializedYear = true } }
+                } label: { Text(selectedYear.map(String.init) ?? "所有年份") }
+            }
+            ToolbarItem(placement: .topBarTrailing) {
+                Button { showingFilters = true } label: {
+                    Image(systemName: recordFilter.isActive ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
+                }.accessibilityLabel(recordFilter.isActive ? "修改记录筛选，已有条件" : "筛选记录")
+                    .accessibilityIdentifier("records.filters")
+            }
+        }
+        .sheet(isPresented: $showingFilters) {
+            ActivityRecordFilterSheet(filter: recordFilter, year: selectedYear, years: years) { filter, year in
+                recordFilter = filter; selectedYear = year; initializedYear = true
+            }
+        }
         .onChange(of: years, initial: true) { _, values in
             if !initializedYear, let year = values.first { selectedYear = year; initializedYear = true }
         }
         .refreshable { await RunningArchiveRuntime.shared.refresh(authorize: true, force: true) }
         .navigationDestination(for: ArchiveActivity.self) { ActivityDetailView(activity: $0) }
+    }
+}
+
+private struct ActivityRecordFilterSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let years: [Int]
+    let apply: (ActivityRecordFilter, Int?) -> Void
+    @State private var selectedYear: Int?
+    @State private var usesDates: Bool
+    @State private var startDate: Date
+    @State private var endDate: Date
+    @State private var minimumDistance: String
+    @State private var maximumDistance: String
+    @State private var minimumDuration: String
+    @State private var maximumDuration: String
+    @State private var error: String?
+    @FocusState private var editingNumber: Bool
+
+    init(filter: ActivityRecordFilter, year: Int?, years: [Int], apply: @escaping (ActivityRecordFilter, Int?) -> Void) {
+        self.years = years; self.apply = apply
+        _selectedYear = State(initialValue: year)
+        _usesDates = State(initialValue: filter.startDate != nil || filter.endDate != nil)
+        _startDate = State(initialValue: filter.startDate ?? Calendar.current.date(from: DateComponents(year: year ?? Calendar.current.component(.year, from: .now), month: 1, day: 1)) ?? .now)
+        _endDate = State(initialValue: filter.endDate ?? .now)
+        _minimumDistance = State(initialValue: filter.minimumKilometers.map { String(format: "%g", $0) } ?? "")
+        _maximumDistance = State(initialValue: filter.maximumKilometers.map { String(format: "%g", $0) } ?? "")
+        _minimumDuration = State(initialValue: filter.minimumMinutes.map { String(format: "%g", $0) } ?? "")
+        _maximumDuration = State(initialValue: filter.maximumMinutes.map { String(format: "%g", $0) } ?? "")
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("年份") {
+                    Picker("记录年份", selection: $selectedYear) {
+                        Text("所有年份").tag(Int?.none)
+                        ForEach(years, id: \.self) { Text(String($0)).tag(Optional($0)) }
+                    }
+                }
+                Section {
+                    Toggle("限定日期范围", isOn: $usesDates)
+                    if usesDates {
+                        DatePicker("开始日期", selection: $startDate, displayedComponents: .date)
+                        DatePicker("结束日期", selection: $endDate, displayedComponents: .date)
+                    }
+                } header: { Text("日期") } footer: { Text("包含开始和结束当天，按跑步开始日期筛选。年份条件仍然生效。") }
+                Section {
+                    numberField("最短距离", value: $minimumDistance, unit: "km")
+                    numberField("最长距离", value: $maximumDistance, unit: "km")
+                } header: { Text("距离") } footer: { Text("留空表示不限；可以只填下限或上限。") }
+                Section {
+                    numberField("最短用时", value: $minimumDuration, unit: "分钟")
+                    numberField("最长用时", value: $maximumDuration, unit: "分钟")
+                } header: { Text("运动用时") }
+                if let error { Section { Text(error).foregroundStyle(.red).font(.subheadline) } }
+                Section { Button("清除全部条件") { reset() } }
+            }
+            .navigationTitle("筛选记录").navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) { Button("应用") { save() } }
+                ToolbarItemGroup(placement: .keyboard) { Spacer(); Button("完成") { editingNumber = false } }
+            }
+        }
+    }
+
+    private func numberField(_ label: String, value: Binding<String>, unit: String) -> some View {
+        HStack {
+            Text(label)
+            Spacer()
+            TextField("不限", text: value).keyboardType(.decimalPad).multilineTextAlignment(.trailing)
+                .focused($editingNumber).frame(maxWidth: 120).accessibilityLabel(label + "，" + unit)
+            Text(unit).foregroundStyle(.secondary)
+        }
+    }
+
+    private func reset() {
+        selectedYear = nil; usesDates = false
+        minimumDistance = ""; maximumDistance = ""; minimumDuration = ""; maximumDuration = ""
+        error = nil; editingNumber = false
+    }
+
+    private func save() {
+        let inputs = [minimumDistance, maximumDistance, minimumDuration, maximumDuration]
+        if inputs.contains(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && ActivityRecordFilter.number($0) == nil }) {
+            error = "距离和用时请输入不小于0的有效数字，或留空表示不限。"; return
+        }
+        let filter = ActivityRecordFilter(startDate: usesDates ? startDate : nil, endDate: usesDates ? endDate : nil,
+            minimumKilometers: ActivityRecordFilter.number(minimumDistance), maximumKilometers: ActivityRecordFilter.number(maximumDistance),
+            minimumMinutes: ActivityRecordFilter.number(minimumDuration), maximumMinutes: ActivityRecordFilter.number(maximumDuration))
+        if let message = filter.validationError() { error = message; return }
+        apply(filter, selectedYear); dismiss()
     }
 }
 
@@ -1015,145 +1159,327 @@ private struct ActivityLogCard: View {
     }
 }
 
+enum ActivityDetailSection: String, CaseIterable, Identifiable {
+    case process = "过程", splits = "分段", analysis = "分析"
+    var id: Self { self }
+}
+
 struct ActivityDetailView: View {
     @EnvironmentObject private var store: ArchiveStore
     @EnvironmentObject private var navigation: ArchiveNavigationStore
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let activity: ArchiveActivity
     @State private var route: ArchiveRouteDetail?
+    @State private var routeCoordinates: [CLLocationCoordinate2D] = []
+    @State private var showingFullMap = false
+    @State private var heroCaptionHeight: CGFloat = 150
     @State private var errorMessage: String?
     @State private var extraMetrics: WorkoutMetricPresentation?
     @State private var extraError: String?
     @State private var detailsLoading = true
+    @State private var reloadGeneration = 0
+    @State private var forceDetailReload = false
+    @State private var detailRequestID = UUID()
+    @State private var chartSelection = ActivityChartSelectionStore()
+    @State private var chartScrollRequest: UUID?
     @State private var presentationID = UUID().uuidString
+    @EnvironmentObject private var journal: TrainingJournal
+    @State private var selectedSection: ActivityDetailSection
+
+    init(activity: ArchiveActivity, initialSection: ActivityDetailSection = .process) {
+        self.activity = activity
+        _selectedSection = State(initialValue: initialSection)
+    }
 
     private var displayActivity: ArchiveActivity { store.activities.first { $0.id == activity.id } ?? activity }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 24) {
-                VStack(alignment: .leading, spacing: 12) {
-                    Text(displayActivity.date.formatted(.dateTime.year().month().day().hour().minute())
-                         + (displayActivity.city.isEmpty ? "" : " · \(displayActivity.city)"))
-                        .font(.subheadline).foregroundStyle(.secondary)
-                    detailMap
-                }
-                overview
-                RunFeedbackCard(activity: displayActivity)
-                Divider()
-                ActivityCharts(series: route?.timeSeries, auxiliary: extraMetrics, activity: displayActivity, isLoading: detailsLoading)
-                if let extraMetrics { RunningFormMetricsView(metrics: extraMetrics) }
-                NavigationLink { RunTrainingAnalysisView(activity: displayActivity) } label: {
-                    detailAction("本次训练分析与公里分段", icon: "chart.xyaxis.line")
-                }.buttonStyle(.plain)
-                if let extraError { Text(extraError).font(.caption).foregroundStyle(.secondary) }
-                Divider()
-                VStack(spacing: 0) {
-                    if store.routeSummary(id: displayActivity.routeId) != nil {
-                        NavigationLink { RouteComparisonView(activity: displayActivity) } label: {
-                            detailAction("同路线历史对比", icon: "chart.xyaxis.line")
-                        }.buttonStyle(.plain)
-                        Divider()
+        ScrollViewReader { scrollProxy in
+          ScrollView {
+            VStack(spacing: 0) {
+                hero
+                LazyVStack(alignment: .leading, spacing: 20) {
+                    overview
+                    contentTabs
+                    switch selectedSection {
+                    case .process:
+                        VStack(spacing: 0) {
+                            Color.clear.frame(height: 1).id("activity.processAnchor")
+                            ActivityCharts(series: route?.timeSeries, auxiliary: extraMetrics, activity: displayActivity,
+                                           isLoading: detailsLoading, selection: chartSelection)
+                                .nativeCard()
+                        }
+                        .task(id: chartScrollRequest) {
+                            guard chartScrollRequest != nil else { return }
+                            await Task.yield()
+                            guard !Task.isCancelled else { return }
+                            withAnimation(.easeInOut(duration: 0.25)) {
+                                scrollProxy.scrollTo("activity.processAnchor", anchor: UnitPoint(x: 0.5, y: 0.14))
+                            }
+                            chartScrollRequest = nil
+                        }
+                    case .splits:
+                        ActivityRunSegments(activityID: displayActivity.id, metrics: extraMetrics, isLoading: detailsLoading,
+                                            onRetry: { forceDetailReload = true; reloadGeneration += 1 },
+                                            selectedIndex: chartSelection.value.intervalIndex,
+                                            onSelect: { interval in
+                                                chartSelection.select(interval)
+                                                selectedSection = .process
+                                                chartScrollRequest = UUID()
+                                            })
+                            .nativeCard()
+                    case .analysis:
+                        ActivityTrainingPanel(activity: displayActivity, metrics: extraMetrics)
                     }
-                    NavigationLink { ReferenceMetricTrendsView() } label: {
-                        detailAction("体能参考与长期趋势", icon: "heart.text.clipboard")
-                    }.buttonStyle(.plain)
-                    Divider()
-                    DisclosureGroup("路线收藏、备注与导出") {
-                        ActivityJournalSection(activity: displayActivity).padding(.top, 10)
-                    }.font(.subheadline).tint(.primary).padding(.vertical, 16)
-                }
-                Button { navigation.openShare(for: displayActivity) } label: {
-                    Label("分享这次跑步", systemImage: "square.and.arrow.up")
-                        .font(.subheadline.weight(.semibold)).frame(maxWidth: .infinity).padding(.vertical, 6)
-                }.buttonStyle(.borderedProminent).buttonBorderShape(.capsule).tint(RunTheme.accent).disabled(route == nil)
-                if let errorMessage { Text(errorMessage).font(.caption).foregroundStyle(.secondary) }
-            }.padding(.horizontal, 20).padding(.top, 12).padding(.bottom, 32)
+                    if selectedSection != .analysis, let extraError {
+                        HStack {
+                            Text(extraError).font(.caption).foregroundStyle(.secondary)
+                            Spacer()
+                            Button("重试") { forceDetailReload = true; reloadGeneration += 1 }.font(.caption)
+                        }
+                    }
+                    if journal.annotation(activity.id).scope != .all {
+                        Text("统计范围：" + journal.annotation(activity.id).scope.title)
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    if let errorMessage { Text(errorMessage).font(.caption).foregroundStyle(.secondary) }
+                }.padding(.horizontal, 20).padding(.top, 8).padding(.bottom, 32)
+            }
+          }
         }
-        .background(Color(uiColor: .systemBackground))
-        .navigationTitle(displayActivity.name).navigationBarTitleDisplayMode(.inline)
+        .background(RunTheme.page)
+        .ignoresSafeArea(edges: .top)
+        .navigationTitle("").navigationBarTitleDisplayMode(.inline)
+        .toolbarBackground(.hidden, for: .navigationBar)
+        .toolbarColorScheme(colorScheme, for: .navigationBar)
         .toolbarVisibility(.hidden, for: .tabBar)
+        .sheet(isPresented: $showingFullMap) {
+            NavigationStack {
+                ActivityHeroMap(coordinates: routeCoordinates, colorScheme: colorScheme,
+                                bottomInset: 24, topInset: 24, isInteractive: true)
+                    .ignoresSafeArea(edges: .bottom)
+                    .navigationTitle("跑步路线").navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) { Button("完成") { showingFullMap = false } }
+                    }
+            }
+        }
         .onAppear { navigation.presentedDetailIDs.insert(presentationID) }
         .onDisappear { navigation.presentedDetailIDs.remove(presentationID) }
-        .toolbar { ToolbarItem(placement: .topBarTrailing) {
-            Button { navigation.openShare(for: displayActivity) } label: { Image(systemName: "square.and.arrow.up") }
-                .accessibilityLabel("分享这次跑步")
-        } }
-        .task(id: activity.id) {
-            let cached = await store.cachedActivityPresentation(id: activity.id)
-            route = cached.0
-            extraMetrics = cached.1
-            detailsLoading = cached.0 == nil || cached.1 == nil
-            defer { detailsLoading = false }
-            do {
-                let presentation = try await store.activityPresentation(id: activity.id)
-                route = presentation.0
-                extraMetrics = presentation.1
-            } catch is CancellationError {} catch {
-                extraError = "部分过程数据暂时不可读取，下次打开会重试。"
-                if route == nil {
-                    route = try? await store.routeDetail(id: activity.id)
-                    if route == nil { errorMessage = error.localizedDescription }
-                }
+        .onChange(of: activity.id) { _, _ in chartSelection.clear(); chartScrollRequest = nil }
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button { showingFullMap = true } label: { Image(systemName: "map") }
+                    .accessibilityLabel("展开跑步路线")
+                    .disabled(routeCoordinates.count < 2)
             }
+            ToolbarItem(placement: .topBarTrailing) {
+                Button { navigation.openShare(for: displayActivity) } label: { Image(systemName: "square.and.arrow.up") }
+                    .accessibilityLabel("分享这次跑步")
+            }
+            ToolbarItem(placement: .topBarTrailing) {
+                Menu {
+                    NavigationLink { ActivityRecordToolsView(activity: displayActivity) } label: { Label("备注与路线", systemImage: "square.and.pencil") }
+                    NavigationLink { ActivityParticipationView(activity: displayActivity) } label: { Label("统计与分析范围", systemImage: "slider.horizontal.3") }
+                    if store.routeSummary(id: displayActivity.routeId) != nil {
+                        NavigationLink { RouteComparisonView(activity: displayActivity) } label: { Label("同路线对比", systemImage: "point.topleft.down.to.point.bottomright.curvepath") }
+                    }
+                    NavigationLink { AnalysisExportView(activityID: displayActivity.id) } label: { Label("导出这次记录", systemImage: "square.and.arrow.up") }
+                } label: { Image(systemName: "ellipsis") }
+                .accessibilityLabel("记录更多操作")
+            }
+        }
+        .task(id: "\(activity.id)|\(reloadGeneration)") {
+            let force = forceDetailReload
+            forceDetailReload = false
+            await loadPresentation(force: force)
+        }
+        .refreshable { await loadPresentation(force: true) }
+    }
+
+    private func loadPresentation(force: Bool) async {
+        let requestID = UUID()
+        detailRequestID = requestID
+        detailsLoading = true
+        errorMessage = nil; extraError = nil
+        if route == nil {
+            route = store.activityRoutePreview(id: activity.id)
+            routeCoordinates = route?.mapCoordinates ?? []
+        }
+        if !force {
+            let cached = await store.cachedActivityPresentation(id: activity.id)
+            guard !Task.isCancelled, detailRequestID == requestID else { return }
+            if let saved = cached.0 { route = saved; routeCoordinates = saved.mapCoordinates }
+            extraMetrics = cached.1
+            chartSelection.reconcile(cached.1?.kilometerSplits?.intervals)
+        }
+        defer { if detailRequestID == requestID { detailsLoading = false } }
+        do {
+            let presentation = try await store.activityPresentation(id: activity.id, force: force)
+            guard !Task.isCancelled, detailRequestID == requestID else { return }
+            route = presentation.0
+            routeCoordinates = presentation.0.mapCoordinates
+            extraMetrics = presentation.1
+            chartSelection.reconcile(presentation.1.kilometerSplits?.intervals)
+        } catch is CancellationError {} catch {
+            guard detailRequestID == requestID else { return }
+            extraError = "部分数据未能加载，请重试。"
         }
     }
 
-    @ViewBuilder private var detailMap: some View {
-        Group {
-            if let route, !route.mapCoordinates.isEmpty {
-                RouteDetailMapView(coordinates: route.mapCoordinates, colorScheme: colorScheme)
-            } else if route == nil && errorMessage == nil && activity.routeId != nil {
-                ZStack { Color(uiColor: .secondarySystemBackground); ProgressView() }
-            } else {
-                ZStack {
-                    Color(uiColor: .secondarySystemBackground)
-                    Label("这次跑步没有可用轨迹", systemImage: "map").font(.subheadline).foregroundStyle(.secondary)
+    private var contentTabs: some View {
+        HStack(spacing: 0) {
+            ForEach(ActivityDetailSection.allCases) { section in
+                Button { selectedSection = section } label: {
+                    Text(section.rawValue)
+                        .font(.subheadline.weight(selectedSection == section ? .semibold : .regular))
+                        .foregroundStyle(selectedSection == section ? Color.primary : Color.secondary)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .contentShape(Rectangle())
+                        .overlay(alignment: .bottom) {
+                            if selectedSection == section {
+                                Capsule().fill(RunTheme.accent).frame(width: 24, height: 3)
+                            }
+                        }
                 }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(selectedSection == section ? .isSelected : [])
             }
-        }.frame(height: 200).clipShape(RoundedRectangle(cornerRadius: 14))
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("记录内容")
+        .accessibilityIdentifier("activity.contentSection")
+    }
+
+    private var hero: some View {
+        ZStack(alignment: .bottomLeading) {
+            if routeCoordinates.count > 1 {
+                ActivityHeroMap(coordinates: routeCoordinates, colorScheme: colorScheme,
+                                bottomInset: heroCaptionHeight + 20, topInset: 120)
+            } else {
+                RunTheme.page
+                VStack(spacing: 12) {
+                    if detailsLoading { ProgressView() }
+                    Image(systemName: "figure.run").font(.system(size: 50, weight: .light))
+                    Text(detailsLoading ? "正在读取路线…" : "这次跑步没有可用轨迹").font(.subheadline)
+                }.foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .padding(.top, 90).padding(.bottom, heroCaptionHeight)
+            }
+            LinearGradient(stops: [
+                .init(color: RunTheme.page.opacity(0), location: 0),
+                .init(color: RunTheme.page.opacity(0.75), location: 0.68),
+                .init(color: RunTheme.page, location: 1)
+            ], startPoint: .top, endPoint: .bottom)
+                .frame(height: heroCaptionHeight + 35).allowsHitTesting(false)
+            VStack(alignment: .leading, spacing: 6) {
+                if !displayActivity.city.isEmpty {
+                    Label(displayActivity.city, systemImage: "location.circle")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Text(displayActivity.name).font(.title2.weight(.semibold)).lineLimit(2)
+                HStack(alignment: .firstTextBaseline, spacing: 7) {
+                    Text(String(format: "%.2f", displayActivity.distanceKm))
+                        .font(.system(.largeTitle, design: .rounded, weight: .semibold)).monospacedDigit()
+                    Text("公里").font(.subheadline).foregroundStyle(.secondary)
+                }
+                Text(activityDateRange).font(.caption).foregroundStyle(.secondary)
+            }.foregroundStyle(.primary).padding(.horizontal, 24).padding(.bottom, 16)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background {
+                    GeometryReader { geometry in
+                        Color.clear.preference(key: ActivityHeroCaptionHeightKey.self, value: geometry.size.height)
+                    }
+                }
+        }
+        .frame(height: heroHeight)
+        .clipped()
+        .onPreferenceChange(ActivityHeroCaptionHeightKey.self) { height in
+            if height > 0, abs(heroCaptionHeight - height) > 1 { heroCaptionHeight = height }
+        }
+        .accessibilityIdentifier("activity.hero")
+    }
+
+    private var heroHeight: CGFloat {
+        // Reserve more of the first screen for the route itself. Caption and
+        // control insets stay unchanged, so MapKit fits a larger route too.
+        let hasOrIsLoadingRoute = routeCoordinates.count > 1 || (route == nil && detailsLoading)
+        let mapSpace: CGFloat = hasOrIsLoadingRoute ? 360 : 260
+        return max(mapSpace + 150, heroCaptionHeight + mapSpace)
+    }
+
+    private var activityDateRange: String {
+        let start = displayActivity.date.formatted(.dateTime.year().month().day().hour().minute())
+        guard let end = displayActivity.workoutEndDate, end >= displayActivity.date else { return start }
+        let endText = Calendar.current.isDate(displayActivity.date, inSameDayAs: end)
+            ? end.formatted(.dateTime.hour().minute()) : end.formatted(.dateTime.year().month().day().hour().minute())
+        return start + "–" + endText
     }
 
     private var facts: [DetailFact] {
-        var result: [DetailFact] = []
-        if let value = displayActivity.avgHeartRate { result.append(DetailFact(label: "平均心率", value: "\(value)", unit: "bpm")) }
-        if let value = displayActivity.maxHeartRate { result.append(DetailFact(label: "最高心率", value: "\(value)", unit: "bpm")) }
-        if let value = displayActivity.avgCadence ?? extraMetrics?.averages[.steps], value > 0 {
-            result.append(DetailFact(label: "平均步频", value: String(format: "%.0f", value), unit: "步/分"))
-        }
-        if let value = displayActivity.avgPower ?? extraMetrics?.averages[.power], value > 0 {
-            result.append(DetailFact(label: "平均功率", value: String(format: "%.0f", value), unit: "W"))
-        }
-        if let value = extraMetrics?.elevationGain ?? route?.elevationGain, value > 0 {
-            result.append(DetailFact(label: "累计爬升", value: String(format: "%.0f", value), unit: "m"))
-        }
+        var result = [
+            DetailFact(label: "运动用时", value: compactDuration, unit: ""),
+            DetailFact(label: "平均配速", value: compactPace, unit: "/公里")
+        ]
         if let value = extraMetrics?.energy, value > 0 {
             result.append(DetailFact(label: "活动能量", value: String(format: "%.0f", value), unit: "千卡"))
+        }
+        if let value = extraMetrics?.elevationGain ?? route?.elevationGain, value >= 0 {
+            result.append(DetailFact(label: "累计爬升", value: String(format: "%.0f", value), unit: "米"))
+        }
+        if let value = displayActivity.avgHeartRate { result.append(DetailFact(label: "平均心率", value: "\(value)", unit: "次/分")) }
+        if let value = displayActivity.maxHeartRate { result.append(DetailFact(label: "最高心率", value: "\(value)", unit: "次/分")) }
+        if let value = displayActivity.avgPower ?? extraMetrics?.averages[.power], value > 0 {
+            result.append(DetailFact(label: "平均功率", value: String(format: "%.0f", value), unit: "瓦"))
+        }
+        if let value = displayActivity.avgCadence ?? extraMetrics?.averages[.steps], value > 0 {
+            result.append(DetailFact(label: "平均步频", value: String(format: "%.0f", value), unit: "步/分"))
         }
         return result
     }
 
     private var overview: some View {
-        VStack(alignment: .leading, spacing: 20) {
-            HStack(alignment: .top, spacing: 16) {
-                primaryValue("距离 · km", String(format: "%.2f", displayActivity.distanceKm), size: 32)
-                primaryValue("运动用时", compactDuration, size: 25)
-                primaryValue("平均配速 · /km", compactPace, size: 25)
-            }
-            if !facts.isEmpty {
-                Divider()
-                LazyVGrid(columns: [GridItem(.flexible(), alignment: .leading), GridItem(.flexible(), alignment: .leading)], alignment: .leading, spacing: 16) {
-                    ForEach(facts) { fact in
+        let columns = Array(repeating: GridItem(.flexible(), spacing: 20, alignment: .leading),
+                            count: dynamicTypeSize.isAccessibilitySize ? 1 : 2)
+        return VStack(alignment: .leading, spacing: 16) {
+            LazyVGrid(columns: columns, alignment: .leading, spacing: 14) {
+                ForEach(Array(facts.prefix(2))) { fact in
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(fact.label).font(.subheadline).foregroundStyle(.secondary)
                         HStack(alignment: .firstTextBaseline, spacing: 4) {
-                            Text(fact.label).font(.caption).foregroundStyle(.secondary)
-                            Spacer(minLength: 4)
-                            Text(fact.value).font(.system(size: 16, weight: .semibold)).monospacedDigit()
-                            Text(fact.unit).font(.system(size: 10)).foregroundStyle(.secondary)
-                        }
+                            Text(fact.value).font(.system(.title2, design: .rounded, weight: .semibold)).monospacedDigit()
+                            if !fact.unit.isEmpty { Text(fact.unit).font(.caption).foregroundStyle(.secondary) }
+                        }.lineLimit(1).minimumScaleFactor(0.75)
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                        .accessibilityElement(children: .combine)
+                }
+            }
+            if facts.count > 2 {
+                Divider()
+                LazyVGrid(columns: columns, alignment: .leading, spacing: 14) {
+                    ForEach(Array(facts.dropFirst(2))) { fact in
+                        ViewThatFits(in: .horizontal) {
+                            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                Text(fact.label).font(.caption).foregroundStyle(.secondary)
+                                Spacer(minLength: 2)
+                                factReading(fact)
+                            }
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(fact.label).font(.caption).foregroundStyle(.secondary)
+                                factReading(fact)
+                            }
+                        }.accessibilityElement(children: .combine)
                     }
                 }
             }
-        }
+        }.foregroundStyle(.primary).nativeCard()
+    }
+
+    private func factReading(_ fact: DetailFact) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 3) {
+            Text(fact.value).font(.subheadline.weight(.semibold)).monospacedDigit()
+            Text(fact.unit).font(.caption2).foregroundStyle(.secondary)
+        }.fixedSize(horizontal: true, vertical: false)
     }
 
     private var compactDuration: String {
@@ -1165,20 +1491,12 @@ struct ActivityDetailView: View {
         let pace = Int((seconds / displayActivity.distanceKm).rounded())
         return String(format: "%d:%02d", pace / 60, pace % 60)
     }
-    private func primaryValue(_ title: String, _ value: String, size: CGFloat) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(title).font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary).lineLimit(1)
-            Text(value).font(.system(size: size, weight: .semibold)).monospacedDigit().lineLimit(1).minimumScaleFactor(0.65)
-                .frame(height: 38, alignment: .bottomLeading)
-        }.frame(maxWidth: .infinity, alignment: .leading)
-    }
-    private func detailAction(_ title: String, icon: String) -> some View {
-        HStack {
-            Label(title, systemImage: icon).foregroundStyle(.primary)
-            Spacer()
-            Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)
-        }.font(.subheadline).padding(.vertical, 16)
-    }
+
+}
+
+private struct ActivityHeroCaptionHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
 }
 
 private struct DetailFact: Identifiable {
@@ -1186,211 +1504,6 @@ private struct DetailFact: Identifiable {
     var value: String
     var unit: String
     var id: String { label }
-}
-
-private struct ChartPoint: Identifiable {
-    var id: Int
-    var seconds: Double
-    var value: Double
-    var segment = 0
-}
-
-private enum ActivityMetric: String, CaseIterable {
-    case pace = "配速", heart = "心率", elevation = "海拔", power = "功率", cadence = "步频"
-    var unit: String {
-        switch self { case .pace: "/km"; case .heart: "bpm"; case .elevation: "m"; case .power: "W"; case .cadence: "步/分" }
-    }
-    var color: Color {
-        switch self { case .pace: .blue; case .heart: .red; case .elevation: .brown; case .power: .orange; case .cadence: .purple }
-    }
-    func formatted(_ value: Double) -> String {
-        if self == .pace {
-            let seconds = max(0, Int((value * 60).rounded()))
-            return String(format: "%d:%02d", seconds / 60, seconds % 60)
-        }
-        return String(format: "%.0f", value)
-    }
-    func ordinate(_ value: Double) -> Double { self == .pace ? -value : value }
-}
-
-private struct ActivityTrendData {
-    var points: [ChartPoint]
-    var mean: Double
-    var minimum: Double
-    var maximum: Double
-    var timeRange: ClosedRange<Double>
-    var valueRange: ClosedRange<Double>
-
-    init(_ raw: [ChartPoint], metric: ActivityMetric) {
-        let ordered = raw.filter { $0.seconds.isFinite && $0.value.isFinite }.sorted { $0.seconds < $1.seconds }
-        mean = ordered.reduce(0) { $0 + $1.value } / Double(max(ordered.count, 1))
-        minimum = ordered.map(\.value).min() ?? 0
-        maximum = ordered.map(\.value).max() ?? 1
-        timeRange = 0...max(1, ordered.last?.seconds ?? 1)
-        let span = max(maximum - minimum, max(abs(maximum), 1) * 0.04)
-        let low = minimum - span * 0.12
-        let high = maximum + span * 0.12
-        valueRange = metric == .pace ? (-high)...(-low) : low...high
-        let gaps = zip(ordered, ordered.dropFirst()).map { $1.seconds - $0.seconds }.filter { $0 > 0 }.sorted()
-        let limit = max(30, (gaps.isEmpty ? 10 : gaps[gaps.count / 2]) * 4)
-        var segment = 0
-        var segmented: [ChartPoint] = []
-        for (index, var point) in ordered.enumerated() {
-            if index > 0 && point.seconds - ordered[index - 1].seconds > limit { segment += 1 }
-            point.segment = segment
-            segmented.append(point)
-        }
-        if segmented.count > 400 {
-            points = ActivityChartSampling.indices(values: segmented.map(\.value), segments: segmented.map(\.segment))
-                .map { segmented[$0] }
-        } else { points = segmented }
-    }
-}
-
-struct ActivityCharts: View {
-    @State private var selectedMetric: ActivityMetric = .pace
-    @State private var selectedSeconds: Double?
-    private let dataSets: [ActivityMetric: ActivityTrendData]
-    private let activity: ArchiveActivity?
-    private let auxiliary: WorkoutMetricPresentation?
-    private let isLoading: Bool
-
-    init(series: ArchiveTimeSeries?, auxiliary: WorkoutMetricPresentation? = nil, activity: ArchiveActivity? = nil, isLoading: Bool = false) {
-        self.isLoading = isLoading
-        self.activity = activity
-        self.auxiliary = auxiliary
-        var result: [ActivityMetric: ActivityTrendData] = [:]
-        for metric in ActivityMetric.allCases {
-            let points: [ChartPoint]
-            if metric == .power || metric == .cadence {
-                points = (auxiliary?.series[metric == .power ? .power : .steps] ?? []).enumerated().map {
-                    ChartPoint(id: $0.offset, seconds: $0.element.seconds, value: $0.element.value)
-                }
-            } else { points = series.map { Self.points(for: metric, series: $0) } ?? [] }
-            if points.count > 1 { result[metric] = ActivityTrendData(points, metric: metric) }
-        }
-        dataSets = result
-    }
-
-    private var metric: ActivityMetric { selectedMetric }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Text("过程分析").font(.headline)
-                Spacer()
-                Text(selectedSeconds.map { elapsed($0, hours: (dataSets[metric]?.timeRange.upperBound ?? 0) >= 3600) } ?? "拖动查看数值")
-                    .font(.caption).monospacedDigit().foregroundStyle(.secondary)
-                if selectedSeconds != nil { Button("重置") { selectedSeconds = nil }.font(.caption) }
-            }
-            Picker("指标", selection: Binding(get: { metric }, set: { selectedMetric = $0; selectedSeconds = nil })) {
-                ForEach(ActivityMetric.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-            }.pickerStyle(.segmented)
-            if let data = dataSets[metric] {
-                metricHeader(data)
-                plot(data)
-                HStack {
-                    Text(data.timeRange.upperBound >= 3600 ? "经过时间（时:分:秒）" : "经过时间（分:秒）")
-                    Spacer()
-                    Text("\(metric == .pace ? "最快" : "最低") \(metric.formatted(data.minimum))  ·  \(metric == .pace ? "最慢" : "最高") \(metric.formatted(data.maximum)) \(metric.unit)")
-                }.font(.system(size: 10)).foregroundStyle(.secondary)
-            } else {
-                VStack(spacing: 12) {
-                    if isLoading { ProgressView() }
-                    Text(isLoading ? "正在读取\(metric.rawValue)数据…" : "这次跑步没有可用的\(metric.rawValue)采样")
-                        .font(.subheadline).foregroundStyle(.secondary)
-                }.frame(maxWidth: .infinity).frame(height: 235)
-            }
-        }
-    }
-
-    private func metricHeader(_ data: ActivityTrendData) -> some View {
-        let selected = selectedSeconds.flatMap { seconds in data.points.min { abs($0.seconds - seconds) < abs($1.seconds - seconds) } }
-        let summary = summaryValue(metric)
-        return HStack(alignment: .firstTextBaseline, spacing: 5) {
-            Text(metric.formatted(selected?.value ?? summary ?? data.mean)).font(.system(size: 25, weight: .semibold)).monospacedDigit()
-            Text(metric.unit).font(.caption).foregroundStyle(.secondary)
-            Spacer()
-            Text(selected == nil ? (summary == nil ? "采样均值" : "全程均值") : "所选时刻")
-                .font(.caption).foregroundStyle(.secondary)
-        }
-    }
-
-    private func plot(_ data: ActivityTrendData) -> some View {
-        Chart {
-            ForEach(data.points) { point in
-                LineMark(x: .value("经过时间", point.seconds), y: .value(metric.rawValue, metric.ordinate(point.value)), series: .value("连续采样区间", point.segment))
-                    .foregroundStyle(metric.color).lineStyle(StrokeStyle(lineWidth: 1.8, lineCap: .round, lineJoin: .round)).interpolationMethod(.linear)
-            }
-            if let seconds = selectedSeconds,
-               let point = data.points.min(by: { abs($0.seconds - seconds) < abs($1.seconds - seconds) }) {
-                RuleMark(x: .value("选中时间", point.seconds)).foregroundStyle(.secondary.opacity(0.5))
-                    .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
-                PointMark(x: .value("经过时间", point.seconds), y: .value(metric.rawValue, metric.ordinate(point.value)))
-                    .foregroundStyle(metric.color).symbolSize(32)
-            }
-        }
-        .chartXScale(domain: data.timeRange).chartYScale(domain: data.valueRange)
-        .chartXSelection(value: $selectedSeconds)
-        .chartXAxis {
-            AxisMarks(values: timeTicks(data.timeRange.upperBound)) { value in
-                AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5, dash: [3, 3])).foregroundStyle(Color.gray.opacity(0.18))
-                AxisValueLabel {
-                    if let seconds = value.as(Double.self) { Text(elapsed(seconds, hours: data.timeRange.upperBound >= 3600)).font(.system(size: 10)).monospacedDigit() }
-                }
-            }
-        }
-        .chartYAxis {
-            AxisMarks(position: .leading, values: .automatic(desiredCount: 4)) { value in
-                AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5)).foregroundStyle(Color.gray.opacity(0.18))
-                AxisValueLabel {
-                    if let number = value.as(Double.self) { Text(metric.formatted(metric == .pace ? -number : number)).font(.system(size: 10)).monospacedDigit() }
-                }
-            }
-        }
-        .frame(height: 180)
-        .accessibilityLabel("\(metric.rawValue)随经过时间变化，单位\(metric.unit)")
-    }
-
-    private func summaryValue(_ metric: ActivityMetric) -> Double? {
-        switch metric {
-        case .pace:
-            guard let activity, activity.distanceKm > 0, let seconds = MonthlyReport.seconds(activity.duration) else { return nil }
-            return seconds / activity.distanceKm / 60
-        case .heart: return activity?.avgHeartRate.map(Double.init)
-        case .power: return activity?.avgPower ?? auxiliary?.averages[.power]
-        case .cadence: return activity?.avgCadence ?? auxiliary?.averages[.steps]
-        case .elevation: return nil
-        }
-    }
-
-    private static func points(for metric: ActivityMetric, series: ArchiveTimeSeries) -> [ChartPoint] {
-        switch metric {
-        case .pace: return paired(series.pace, elapsed: series.elapsed).filter { (2...30).contains($0.value) }
-        case .elevation: return paired(series.elevation.map(Optional.some), elapsed: series.elapsed)
-        case .heart:
-            guard series.heartRateElapsed != nil || series.heartRate.count == series.elapsed.count else { return [] }
-            let times = series.heartRateElapsed ?? series.elapsed
-            return paired(series.heartRate.map(Optional.some), elapsed: times).filter { $0.value > 0 }
-        case .power, .cadence: return []
-        }
-    }
-    private static func paired(_ values: [Double?], elapsed: [Double]) -> [ChartPoint] {
-        values.enumerated().compactMap { index, value in
-            guard let value, index < elapsed.count, value.isFinite, elapsed[index].isFinite else { return nil }
-            return ChartPoint(id: index, seconds: elapsed[index], value: value)
-        }
-    }
-    private func elapsed(_ seconds: Double, hours: Bool) -> String {
-        let value = max(0, Int(seconds.rounded()))
-        return hours ? String(format: "%d:%02d:%02d", value / 3600, value / 60 % 60, value % 60)
-            : String(format: "%d:%02d", value / 60, value % 60)
-    }
-    private func timeTicks(_ duration: Double) -> [Double] {
-        let steps: [Double] = [30, 60, 120, 300, 600, 900, 1200, 1800, 3600, 7200, 14400]
-        let interval = steps.first { $0 >= duration / 4 } ?? 14400
-        return Array(stride(from: 0, through: duration, by: interval))
-    }
 }
 
 struct MiniRouteView: View {
@@ -1710,49 +1823,4 @@ final class MapCoordinator: NSObject, MKMapViewDelegate {
         renderer.lineJoin = .round
         return renderer
     }
-}
-
-// HealthKit locations are WGS-84. Mainland Chinese map tiles use GCJ-02, so
-// convert only the coordinates passed to MapKit and keep all stored data raw.
-private func mapDisplayCoordinate(_ coordinate: CLLocationCoordinate2D) -> CLLocationCoordinate2D {
-    guard !isOutsideChina(coordinate) else { return coordinate }
-    let (latitude, longitude) = wgs84ToGCJ02(latitude: coordinate.latitude, longitude: coordinate.longitude)
-    return CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
-}
-
-func mapDisplayCoordinates(_ coordinates: [CLLocationCoordinate2D]) -> [CLLocationCoordinate2D] {
-    coordinates.map(mapDisplayCoordinate)
-}
-
-private func isOutsideChina(_ coordinate: CLLocationCoordinate2D) -> Bool {
-    coordinate.longitude < 72.004 || coordinate.longitude > 137.8347
-        || coordinate.latitude < 0.8293 || coordinate.latitude > 55.8271
-}
-
-private func wgs84ToGCJ02(latitude: Double, longitude: Double) -> (Double, Double) {
-    let earthRadius = 6378245.0
-    let eccentricity = 0.00669342162296594323
-    let deltaLatitude = transformLatitude(longitude - 105.0, latitude - 35.0)
-    let deltaLongitude = transformLongitude(longitude - 105.0, latitude - 35.0)
-    let radLatitude = latitude / 180.0 * Double.pi
-    let magic = max(1 - eccentricity * sin(radLatitude) * sin(radLatitude), 0.000001)
-    let sqrtMagic = sqrt(magic)
-    let adjustedLatitude = latitude + (deltaLatitude * 180.0) / ((earthRadius * (1 - eccentricity)) / (magic * sqrtMagic) * Double.pi)
-    let adjustedLongitude = longitude + (deltaLongitude * 180.0) / (earthRadius / sqrtMagic * cos(radLatitude) * Double.pi)
-    return (adjustedLatitude, adjustedLongitude)
-}
-
-private func transformLatitude(_ x: Double, _ y: Double) -> Double {
-    var result = -100.0 + 2.0 * x + 3.0 * y + 0.2 * y * y + 0.1 * x * y + 0.2 * sqrt(abs(x))
-    result += (20.0 * sin(6.0 * x * Double.pi) + 20.0 * sin(2.0 * x * Double.pi)) * 2.0 / 3.0
-    result += (20.0 * sin(y * Double.pi) + 40.0 * sin(y / 3.0 * Double.pi)) * 2.0 / 3.0
-    result += (160.0 * sin(y / 12.0 * Double.pi) + 320.0 * sin(y * Double.pi / 30.0)) * 2.0 / 3.0
-    return result
-}
-private func transformLongitude(_ x: Double, _ y: Double) -> Double {
-    var result = 300.0 + x + 2.0 * y + 0.1 * x * x + 0.1 * x * y + 0.1 * sqrt(abs(x))
-    result += (20.0 * sin(6.0 * x * Double.pi) + 20.0 * sin(2.0 * x * Double.pi)) * 2.0 / 3.0
-    result += (20.0 * sin(x * Double.pi) + 40.0 * sin(x / 3.0 * Double.pi)) * 2.0 / 3.0
-    result += (150.0 * sin(x / 12.0 * Double.pi) + 300.0 * sin(x / 30.0 * Double.pi)) * 2.0 / 3.0
-    return result
 }

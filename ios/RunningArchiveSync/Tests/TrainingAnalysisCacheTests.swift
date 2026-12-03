@@ -199,6 +199,17 @@ import Foundation
         persisted.updateSummaries(archive.activities)
         check(persisted.isPaused && persisted.record(id: second.id) != nil, "ordered writes retain latest pause and completed results")
 
+        let beforeScope = persisted.timelineBuildCount
+        persisted.setExcludedActivityIDs([second.id], activities: archive.activities)
+        check(!persisted.summaries.contains { $0.id == second.id } && !persisted.validRecords.contains { $0.id == second.id }, "scope removes an activity from aggregate summaries and cached analysis presentation")
+        check(persisted.record(id: second.id) != nil, "scope preserves original single-activity analysis cache")
+        let scopedContext = persisted.context(activities: archive.activities, now: .now)
+        check(!scopedContext.evidence.flatMap(\.activity_ids).contains(second.id), "AI analysis evidence excludes scoped-out raw IDs")
+        _ = persisted.loadTimeline(now: .now)
+        check(persisted.timelineBuildCount > beforeScope, "scope changes invalidate load timeline")
+        persisted.setExcludedActivityIDs([], activities: archive.activities)
+        check(persisted.validRecords.contains { $0.id == second.id }, "scope restoration reuses cached analysis without erasing records")
+
         let beforeCalibration = persisted.timelineBuildCount
         try await persisted.saveCalibration(maximum: 190, source: "fixture", performanceID: nil)
         _ = persisted.loadTimeline(now: .now)

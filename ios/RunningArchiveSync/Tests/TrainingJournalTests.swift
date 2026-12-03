@@ -117,6 +117,33 @@ struct TrainingJournalTests {
         let beforeDST = calendar.date(from:DateComponents(year:2026,month:3,day:7,hour:23))!
         let raceDay = calendar.date(from:DateComponents(year:2026,month:3,day:9,hour:7))!
         check(RaceGoal(name:"test",date:raceDay,distanceKm:10).daysRemaining(now:beforeDST,calendar:calendar) == 2,"countdown uses calendar days across DST")
+        let scopeURL = directory.appending(path: "scope.json")
+        let scoped = TrainingJournal(fileURL: scopeURL)
+        var notifications = 0
+        scoped.onAnalysisScopeChange = { _, _ in notifications += 1 }
+        var scopedNote = RunAnnotation()
+        check(scopedNote.includedInStatistics && scopedNote.includedInAnalysis && scopedNote.includedInRecords, "legacy/default annotations include all uses")
+        scopedNote.participation = .totalsOnly
+        check(scoped.saveAnnotation(scopedNote, id: "pb"), "totals-only scope saved")
+        check(scoped.data.excludedStatisticsIDs.isEmpty && scoped.data.excludedAnalysisIDs == ["pb"] && scoped.data.excludedRecordIDs == ["pb"], "totals-only keeps volume but excludes trends and PB")
+        check(!RunRecord.history(activities: runs, category: .five, gps: false, journal: scoped.data).contains { $0.id == "pb" }, "participation scope filters personal records")
+        scopedNote.participation = .excluded
+        check(scoped.saveAnnotation(scopedNote, id: "pb"), "excluded scope saved")
+        check(scoped.data.excludedStatisticsIDs == ["pb"], "excluded scope removes totals")
+        check(TrainingJournal(fileURL: scopeURL).annotation("pb").scope == .excluded, "scope survives reload")
+        scopedNote.note = "保留原始记录与本机备注"
+        check(scoped.saveAnnotation(scopedNote, id: "pb"), "note can be edited independently")
+        check(notifications == 2, "note edits do not invalidate analysis scope")
+        scopedNote.participation = .all
+        check(scoped.saveAnnotation(scopedNote, id: "pb"), "scope can be restored")
+        check(scoped.data.excludedAnalysisIDs.isEmpty && scoped.data.excludedStatisticsIDs.isEmpty && scoped.annotation("pb").note == scopedNote.note, "restore includes data without deleting notes")
+        scopedNote.excludeFromRecords = true
+        check(scoped.saveAnnotation(scopedNote, id: "pb"), "independent PB exclusion saved")
+        check(scoped.data.excludedAnalysisIDs.isEmpty && scoped.data.excludedRecordIDs == ["pb"], "PB-only exclusion does not alter load")
+        let legacyBytes = Data("{\"kind\":\"未分类\",\"note\":\"old\",\"favoriteRoute\":false,\"routeName\":\"\",\"excludeFromRecords\":false}".utf8)
+        let legacyNote = try JSONDecoder().decode(RunAnnotation.self, from: legacyBytes)
+        check(legacyNote.scope == .all && legacyNote.note == "old", "old journals decode without participation field")
+
         let corrupt = Data("{broken".utf8); try corrupt.write(to:url)
         let broken = TrainingJournal(fileURL:url)
         check(!broken.saveAnnotation(RunAnnotation(),id:"x"),"corrupt file protected from overwrite")

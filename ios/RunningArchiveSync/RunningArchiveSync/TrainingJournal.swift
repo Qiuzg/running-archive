@@ -33,6 +33,21 @@ enum FeedbackSharing: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+enum ActivityParticipation: String, Codable, CaseIterable, Identifiable {
+    case all, totalsOnly, excluded
+    var id: Self { self }
+    var title: String {
+        switch self { case .all: "统计与分析"; case .totalsOnly: "仅跑量统计"; case .excluded: "不纳入统计与分析" }
+    }
+    var detail: String {
+        switch self {
+        case .all: "参与跑量、月年汇总、训练趋势、AI计划及个人纪录。"
+        case .totalsOnly: "保留跑量和月年汇总，不参与训练负荷、趋势、AI输入或个人纪录。"
+        case .excluded: "不参与跑量汇总、训练分析、AI输入及个人纪录；记录、路线和已核对的训练仍保留。"
+        }
+    }
+}
+
 struct RunAnnotation: Codable, Equatable {
     var kind: TrainingKind = .unspecified
     var effort: Int?
@@ -40,6 +55,11 @@ struct RunAnnotation: Codable, Equatable {
     var favoriteRoute = false
     var routeName = ""
     var excludeFromRecords = false
+    var participation: ActivityParticipation? = nil
+    var scope: ActivityParticipation { participation ?? .all }
+    var includedInStatistics: Bool { scope != .excluded }
+    var includedInAnalysis: Bool { scope == .all }
+    var includedInRecords: Bool { scope == .all && !excludeFromRecords }
     // Optional additions keep existing journals readable; legacy feedback remains private.
     var feeling: RunFeeling? = nil
     var fatigue: RunFatigue? = nil
@@ -128,6 +148,9 @@ struct JournalData: Codable {
     var races: [RaceGoal] = []
     var plans: [PlannedRun] = []
     var analyses: [String: EffortAnalysis] = [:]
+    var excludedStatisticsIDs: Set<String> { Set(annotations.filter { !$0.value.includedInStatistics }.keys) }
+    var excludedAnalysisIDs: Set<String> { Set(annotations.filter { !$0.value.includedInAnalysis }.keys) }
+    var excludedRecordIDs: Set<String> { Set(annotations.filter { !$0.value.includedInRecords }.keys) }
 }
 
 enum JournalError: LocalizedError {
@@ -146,6 +169,7 @@ final class TrainingJournal: ObservableObject {
     @Published private(set) var data = JournalData()
     @Published var errorMessage: String?
     var onFeedbackChange: ((JournalData, JournalData) -> Void)?
+    var onAnalysisScopeChange: ((JournalData, JournalData) -> Void)?
     private let fileURL: URL
     private var readable = true
     private var restored = false
@@ -219,11 +243,37 @@ final class TrainingJournal: ObservableObject {
         if noteChanged { cleaned.noteUpdatedAt = now }
         guard commit({ $0.annotations[id] = cleaned }) else { return false }
         if ratingsChanged || noteChanged || old.sharing != cleaned.sharing { onFeedbackChange?(previous, data) }
+        if old.scope != cleaned.scope || old.excludeFromRecords != cleaned.excludeFromRecords { onAnalysisScopeChange?(previous, data) }
         return true
     }
     @discardableResult func setOverride(_ value: Bool?, a: String, b: String) -> Bool {
         commit { $0.routeOverrides[Self.pairKey(a, b)] = value }
     }
+    /// Atlas corrections share the existing symmetric pairs with the route comparison screen.
+    /// Joining moves one record out of its old group; one atomic write preserves unrelated metadata.
+    @discardableResult func correctRouteGroup(activityID: String, members: [String], previous: [String], mode: Int) -> Bool {
+        guard !activityID.isEmpty, (0...2).contains(mode) else { return reject("路线校正无效。") }
+        return commit { next in
+            if mode == 0 {
+                next.routeOverrides = next.routeOverrides.filter { !$0.key.split(separator: "|").map(String.init).contains(activityID) }
+            } else {
+                let target = Set(members).subtracting([activityID])
+                if mode == 1 {
+                    for (pair, included) in next.routeOverrides where included {
+                        let ids = pair.split(separator: "|").map(String.init)
+                        if ids.contains(activityID), let other = ids.first(where: { $0 != activityID }), !target.contains(other) {
+                            next.routeOverrides[pair] = false
+                        }
+                    }
+                    for id in Set(previous).subtracting(target).subtracting([activityID]) {
+                        next.routeOverrides[Self.pairKey(activityID, id)] = false
+                    }
+                }
+                for id in target { next.routeOverrides[Self.pairKey(activityID, id)] = mode == 1 }
+            }
+        }
+    }
+
     @discardableResult func saveRace(_ value: RaceGoal) -> Bool {
         guard !value.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               value.distanceKm.isFinite, (0.1...300).contains(value.distanceKm),
@@ -341,7 +391,7 @@ struct RunRecord: Identifiable {
     var id: String { activity.id }
     static func history(activities: [ArchiveActivity], category: RecordDistance, gps: Bool, journal: JournalData, year: Int? = nil) -> [Self] {
         activities.compactMap { a in
-            guard a.date <= .now, !((journal.annotations[a.id]?.excludeFromRecords) ?? false),
+            guard a.date <= .now, journal.annotations[a.id]?.includedInRecords ?? true,
                   year == nil || Calendar.current.component(.year, from: a.date) == year else { return nil }
             if gps {
                 guard let effort = journal.analyses[a.id]?.efforts.first(where: { $0.distance == category }) else { return nil }

@@ -2,82 +2,81 @@ import SwiftUI
 
 struct AITrainingView: View {
     @EnvironmentObject private var training: AITrainingStore
-    @EnvironmentObject private var archive: ArchiveStore
-    @EnvironmentObject private var journal: TrainingJournal
     @State private var showingSettings = false
-
     @State private var raceToConfigure: RaceGoal?
-    init(raceGoal: RaceGoal? = nil) {
+    @State private var selectedDay: String?
+
+    init(raceGoal: RaceGoal? = nil, selectedDay: String? = nil) {
+        _selectedDay = State(initialValue: selectedDay)
         _raceToConfigure = State(initialValue: raceGoal)
         _showingSettings = State(initialValue: raceGoal != nil)
     }
 
+    private var toolDate: Date { selectedDay.flatMap { AIDate.parse($0, calendar: AIDate.localCalendar) } ?? .now }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
+                TrainingPhaseDashboard(revision: training.current, selectedDay: $selectedDay)
                 TrainingPhaseGoalCard(profile: training.state.profile) { showingSettings = true }
                 if training.isWorking {
                     HStack(spacing: 12) {
                         ProgressView()
                         Text(training.status).font(.subheadline)
                         Spacer()
-                        Button("停止") { RunningArchiveRuntime.shared.cancelAnalysis() }.font(.caption)
+                        Button("停止") { RunningArchiveRuntime.shared.cancelAnalysis() }.font(.subheadline)
                     }.nativeCard()
                 }
                 if let error = training.errorMessage {
                     VStack(alignment: .leading, spacing: 10) {
-                        Label(error, systemImage: "exclamationmark.triangle").font(.subheadline)
+                        Text(error).font(.subheadline)
                         Button("重试更新") { RunningArchiveRuntime.shared.scheduleAnalysis(force: true) }
                             .disabled(training.isWorking || !training.configured)
                     }.nativeCard()
                 }
-                if let revision = training.current {
-                    if TrainingFeedback.stale(snapshot: revision.feedbackContext, activities: archive.activities, journal: journal.data, now: .now, calendar: AIDate.localCalendar) {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Label("跑后反馈已变化", systemImage: "arrow.clockwise").font(.headline)
-                            Text("当前仍是上一版安排。更新后查看新建议；手动修改的课程会继续保留。").font(.subheadline)
-                            Button("用最新反馈更新") { RunningArchiveRuntime.shared.scheduleAnalysis(force: true) }
-                                .disabled(training.isWorking || !training.configured)
-                        }.nativeCard()
-                    }
-                    TrainingPhaseDashboard(revision: revision)
-                    if !revision.plan.limitations.isEmpty {
-                        DisclosureGroup("数据与分析说明") {
-                            VStack(alignment: .leading, spacing: 8) {
-                                ForEach(revision.plan.limitations, id: \.self) { Text($0).font(.caption).foregroundStyle(.secondary) }
-                            }.padding(.top, 10)
-                        }.nativeCard()
-                    }
-                    Text("更新于 \(revision.createdAt.formatted(date: .abbreviated, time: .shortened)) · \(revision.model == AITrainingConfiguration.defaultModel ? "DeepSeek V4.1 Flash" : revision.model)")
-                        .font(.caption).foregroundStyle(.secondary)
-                } else {
-                    ContentUnavailableView {
-                        Label("生成你的训练安排", systemImage: "figure.run")
-                    } description: {
-                        Text(training.configured ? "结合近期跑步、目标和可训练时间，生成下一周安排。" : "设置目标与 DeepSeek API Key，让计划随跑步记录更新。")
-                    } actions: {
-                        Button(training.configured ? "生成训练计划" : "设置 AI 训练") {
-                            if training.configured { RunningArchiveRuntime.shared.scheduleAnalysis(force: true) }
-                            else { showingSettings = true }
-                        }.buttonStyle(.borderedProminent).disabled(training.isWorking)
-                    }
+                if training.current == nil && training.state.scheduledSessions.isEmpty {
+                    Button(training.configured ? "生成七天建议" : "设置 AI 训练（可选）") {
+                        if training.configured { RunningArchiveRuntime.shared.scheduleAnalysis(force: true) }
+                        else { showingSettings = true }
+                    }.font(.subheadline).disabled(training.isWorking)
                     if !training.status.isEmpty { Text(training.status).font(.caption).foregroundStyle(.secondary) }
                 }
-                if training.current != nil {
-                    Button {
-                        RunningArchiveRuntime.shared.scheduleAnalysis(force: true)
-                    } label: { Label("分析跑步并生成新计划", systemImage: "arrow.clockwise").frame(maxWidth: .infinity) }
-                        .buttonStyle(.bordered).disabled(training.isWorking || !training.configured)
-                }
-                Button("目标、可训练时间与模型设置") { showingSettings = true }.font(.subheadline)
             }.padding(16)
         }
-        .background(RunTheme.page).navigationTitle("阶段训练").navigationBarTitleDisplayMode(.inline)
+        .background(RunTheme.page).navigationTitle("训练日历").navigationBarTitleDisplayMode(.inline)
         .toolbar { ToolbarItem(placement: .topBarTrailing) {
-            Button { showingSettings = true } label: { Image(systemName: "gearshape") }
+            Menu {
+                NavigationLink { CourseLibraryView(initialDate: selectedDay) } label: { Label("常练课程", systemImage: "books.vertical") }
+                Section("调整日历") {
+                    NavigationLink { TrainingScheduleAdjustmentView(mode: .swap, initialDate: toolDate) } label: { Label("交换两天", systemImage: "arrow.left.arrow.right") }
+                    NavigationLink { TrainingScheduleAdjustmentView(mode: .copyWeek, initialDate: toolDate) } label: { Label("复制到下周", systemImage: "calendar.badge.plus") }
+                }
+                if !training.state.scheduledSessions.isEmpty {
+                    NavigationLink { TrainingWatchSyncView() } label: { Label("Apple Watch 同步", systemImage: "applewatch") }
+                }
+                if let revision = training.current {
+                    NavigationLink { TrainingPlanExplanationView(revision: revision) } label: { Label("安排依据与历史", systemImage: "text.alignleft") }
+                    Button { RunningArchiveRuntime.shared.scheduleAnalysis(force: true) } label: { Label("更新 AI 建议", systemImage: "arrow.clockwise") }
+                        .disabled(training.isWorking || !training.configured)
+                }
+                Button { showingSettings = true } label: { Label("目标与训练设置", systemImage: "gearshape") }
+            } label: {
+                HStack(spacing: 6) {
+                    if training.isWorking { ProgressView().controlSize(.small) }
+                    Label("工具", systemImage: "ellipsis.circle")
+                }
+            }
+            .accessibilityIdentifier("training.calendar.tools")
         } }
         .sheet(isPresented: $showingSettings, onDismiss: { raceToConfigure = nil }) { AITrainingSettingsView(initialRace: raceToConfigure) }
         .task { if !showingSettings { RunningArchiveRuntime.shared.scheduleAnalysis() }; await training.syncWatch() }
+    }
+}
+
+private struct TrainingWatchSyncView: View {
+    var body: some View {
+        ScrollView { WatchPlanSyncCard().nativeCard().padding(16) }
+            .background(RunTheme.page).navigationTitle("Apple Watch 同步").navigationBarTitleDisplayMode(.inline)
     }
 }
 
@@ -89,16 +88,17 @@ struct AITrainingSessionView: View {
     let editable: Bool
     @State private var selectedDate: String
     @State private var showingEditor = false
+    @State private var savingCourse = false
     init(session: AITrainingSession, editable: Bool = false) {
         initialSession = session
         self.editable = editable
         _selectedDate = State(initialValue: session.date)
     }
     private var session: AITrainingSession {
-        editable ? (training.current?.plan.sessions.first { $0.date == selectedDate } ?? initialSession) : initialSession
+        editable ? (training.state.calendarSessions.first { $0.date == selectedDate } ?? initialSession) : initialSession
     }
     private var canEdit: Bool {
-        editable && session.date >= AIDate.key(.now, calendar: AIDate.localCalendar) && !training.state.completed.contains { $0.id == session.date }
+        editable && training.state.scheduledSessions.contains(where: { $0.date == session.date }) && session.date >= AIDate.key(.now, calendar: AIDate.localCalendar) && !training.state.completed.contains { $0.id == session.date }
     }
     var body: some View {
         List {
@@ -115,16 +115,22 @@ struct AITrainingSessionView: View {
                 }
                 Text(session.intensity)
             }
-            if session.kind != .rest {
-                TrainingExecutionSection(session: session)
+            Section("这次怎么跑") {
+                Text(session.purpose).font(.subheadline).lineLimit(3)
+                if session.purpose.count > 90 {
+                    DisclosureGroup("完整训练说明") { Text(session.purpose).font(.subheadline).foregroundStyle(.secondary) }
+                }
             }
-            Section("训练目的") { Text(session.purpose) }
             if let workout = session.workout {
                 RunWorkoutSections(workout: workout)
             } else {
                 ForEach(Array(session.steps.enumerated()), id: \.offset) { _, step in
                     Section("\(step.phase) · \(Int(step.minutes)) 分钟") { Text(step.instructions) }
                 }
+            }
+            if session.kind != .rest {
+                TrainingExecutionSection(session: session)
+                Section { Button("存为常练课程", systemImage: "books.vertical") { savingCourse = true } }
             }
             if canEdit {
                 Section {
@@ -137,15 +143,6 @@ struct AITrainingSessionView: View {
                     if let error = watch.errorMessage { Text(error).font(.caption).foregroundStyle(.secondary) }
                     else if !watch.status.isEmpty { Text(watch.status).font(.caption).foregroundStyle(.secondary) }
                 } footer: { Text("更新本期待跑课程，包含这次训练；已完成记录保留，不会重复添加。") }
-            }
-            if let revision = training.state.revisions.reversed().first(where: { $0.plan.sessions.contains(session) }),
-               let feedback = revision.feedbackContext,
-               !Set(session.evidence_ids).isDisjoint(with: Set(feedback.map(\.id))) {
-                Section("参考跑后自述") {
-                    NavigationLink("这次训练引用了哪些反馈") {
-                        FeedbackPlanEvidenceView(revision: revision, selectedIDs: Set(session.evidence_ids))
-                    }
-                }
             }
             if let context = training.state.revisions.reversed().first(where: { $0.plan.sessions.contains(session) })?.analysisContext,
                !Set(session.evidence_ids).intersection(context.evidenceIDs).isEmpty {
@@ -169,6 +166,8 @@ struct AITrainingSessionView: View {
         .sheet(isPresented: $showingEditor) {
             AITrainingSessionEditor(session: session) { selectedDate = $0 }
         }
+        .sheet(isPresented: $savingCourse) { CourseSaveView(session: session) }
+        .task { try? training.reconcileSessions(activities: archive.activities) }
     }
 }
 
@@ -179,14 +178,18 @@ struct AITrainingHistoryView: View {
             ForEach(training.state.revisions.reversed()) { revision in
                 Section(revision.createdAt.formatted(date: .abbreviated, time: .shortened)) {
                     Text(revision.plan.stage).font(.headline)
-                    Text(revision.plan.summary).font(.subheadline)
-                    ForEach(Array(revision.plan.adjustments.enumerated()), id: \.offset) { _, change in
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text(change.date + " · " + change.change).font(.subheadline.bold())
-                            Text(change.reason).font(.subheadline).foregroundStyle(.secondary)
+                    Text(revision.plan.brief?.focus ?? "查看当时的课程与安排依据").font(.subheadline).lineLimit(2)
+                    if !revision.plan.adjustments.isEmpty {
+                        DisclosureGroup("历史调整说明") {
+                            ForEach(Array(revision.plan.adjustments.enumerated()), id: \.offset) { _, change in
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Text(change.date + " · " + change.change).font(.subheadline.bold())
+                                    Text(change.reason).font(.subheadline).foregroundStyle(.secondary)
+                                }
+                            }
                         }
                     }
-                    NavigationLink("当时的跑后反馈与计划响应") { FeedbackPlanEvidenceView(revision: revision) }
+                    NavigationLink("当时的安排依据") { TrainingPlanExplanationView(revision: revision) }
                     DisclosureGroup("查看这一版安排") {
                         ForEach(revision.plan.sessions) { session in
                             NavigationLink { AITrainingSessionView(session: session) } label: {
@@ -239,6 +242,9 @@ struct AITrainingSettingsView: View {
     @State private var loadingModels = false
     @State private var modelError: String?
     @State private var message: String?
+    @State private var editingGoal = false
+    @State private var editingAvailability = false
+    @State private var editingModel = false
 
     var body: some View {
         NavigationStack {
@@ -247,9 +253,10 @@ struct AITrainingSettingsView: View {
                     Toggle("启用 AI 训练", isOn: $configuration.enabled)
                     Toggle("跑后自动生成新计划", isOn: $configuration.automatic).disabled(!configuration.enabled)
                 } footer: {
-                    Text("开启后，将目标、可训练时间、近六周训练摘要、最近三次分段统计、个人纪录、可用恢复背景及你单独授权的跑后反馈发送到所配置的模型服务。路线坐标留在本机。后台未完成的分析会在下次打开时补做。")
+                    Text("开启后，将目标、可训练时间、近六周训练摘要、最近三次分段统计、个人纪录、固定课程及可用恢复背景发送到所配置的模型服务。路线坐标留在本机。后台未完成的分析会在下次打开时补做。")
                 }
-                Section("目标") {
+                Section {
+                    DisclosureGroup(isExpanded: $editingGoal) {
                     TextField("例如：12月半马提升成绩", text: $profile.goal, axis: .vertical).lineLimit(2...4)
                     if !journal.data.races.isEmpty {
                         Menu("使用已有赛事目标") {
@@ -264,8 +271,16 @@ struct AITrainingSettingsView: View {
                     TextField("目标用时，如 01:45:00（可选）", text: $targetTime).keyboardType(.numbersAndPunctuation)
                     Toggle("设置目标日期", isOn: $hasDeadline)
                     if hasDeadline { DatePicker("目标日期", selection: $deadline, in: AIDate.localCalendar.startOfDay(for: .now)..., displayedComponents: .date) }
+                    } label: {
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text("训练目标").font(.headline)
+                            Text(profile.goal).font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
+                            if hasDeadline { Text(deadline.formatted(date: .abbreviated, time: .omitted)).font(.caption).foregroundStyle(.secondary) }
+                        }
+                    }
                 }
-                Section("可训练时间") {
+                Section {
+                    DisclosureGroup(isExpanded: $editingAvailability) {
                     ForEach(1...7, id: \.self) { day in
                         Toggle(dayName(day), isOn: Binding(
                             get: { profile.availableDays.contains(day) },
@@ -282,8 +297,16 @@ struct AITrainingSettingsView: View {
                         ForEach(profile.availableDays, id: \.self) { Text(dayName($0)).tag($0) }
                     }
                     Stepper("该日最多 \(Int(profile.longRunMinutes)) 分钟", value: $profile.longRunMinutes, in: 10...480, step: 10)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text("可训练时间").font(.headline)
+                            Text("每周 \(profile.availableDays.count) 天 · 普通训练最多 \(Int(profile.minutesPerDay)) 分钟").font(.subheadline).foregroundStyle(.secondary)
+                            Text(profile.availableDays.map(dayName).joined(separator: " · ")).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
                 }
                 Section {
+                    DisclosureGroup(isExpanded: $editingModel) {
                     SecureField("DeepSeek API Key", text: $apiKey).textContentType(.password)
                         .textInputAutocapitalization(.never).autocorrectionDisabled()
                     Picker("模型", selection: $configuration.model) {
@@ -307,7 +330,13 @@ struct AITrainingSettingsView: View {
                             } catch { message = "测试连接失败：\(error.localizedDescription)" }
                         }
                     }.disabled(testing || apiKey.isEmpty)
-                } header: { Text("DeepSeek") } footer: { Text("密钥仅保存到这台设备的钥匙串。") }
+                    } label: {
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text("模型连接").font(.headline)
+                            Text(apiKey.isEmpty ? "尚未填写 API Key" : configuration.model).font(.subheadline).foregroundStyle(.secondary)
+                        }
+                    }
+                } footer: { Text("密钥仅保存到这台设备的钥匙串。") }
                 Section("高级设置") {
                     TextField("HTTPS 基础地址", text: $configuration.baseURL).keyboardType(.URL)
                         .textInputAutocapitalization(.never).autocorrectionDisabled()
@@ -333,7 +362,8 @@ struct AITrainingSettingsView: View {
                 targetTime = profile.targetSeconds.map { TrainingFormat.duration($0) } ?? ""
                 hasDeadline = profile.targetDate != nil
                 deadline = profile.targetDate ?? .now.addingTimeInterval(90 * 86400)
-                if let initialRace { useRace(initialRace) }
+                if let initialRace { useRace(initialRace); editingGoal = true }
+                editingModel = apiKey.isEmpty
             }
             .task(id: configuration.baseURL + "|" + apiKey) {
                 models = []
@@ -406,13 +436,16 @@ struct AITrainingDataGuide: View {
 
     var body: some View {
         List {
-            Section("主观反馈的使用范围") {
-                Text("subjective_feedback 只包含近六周已授权的实际跑步反馈。每条可选择仅本机、评分、评分及该条备注；旧记录默认仅本机。用力程度、感受、跑后疲劳及填写/修改时间独立提供，不用于重算心率负荷、区间或能力指标。")
-                Text("AI 需引用具体反馈，解释对七天计划的响应或未调整的原因。修改或撤回授权会使旧请求失效，历史计划保留当时的依据；私人备注与路线名称不会自动发送。")
+            Section("发送范围") {
+                Text("计划使用可读取的客观记录、训练目标与时间安排。历史评分、私人备注和路线名称不发送给模型。")
             }
             Section("目标与时间") {
                 Text("目标文字、目标距离（km）、目标用时（秒）、目标当地日期；每周可训练日（周一=1）、普通日时长上限、长距离日与该日时长上限。")
                 Text("当地时区、今天、计划起止日期、42 天回看窗口；任务为分析实际跑步并生成新的七天计划。今天已跑步时，从明天开始安排七天。")
+            }
+            Section("固定课程与休息日") {
+                Text("未来七天内手动固定及已确认的课程结构，以及紧邻该窗口的固定课程，会作为规划约束。发送日期、课型、分段、时长和强度、目的说明；固定休息日同样保留。")
+                Text("不发送完成证据或私人跑后备注。你设置的精确配速或心率提醒只保留原值，模型不能据此推断实测阈值。")
             }
             Section("最近 42 天 · 每次跑步摘要") {
                 Text("记录 ID、开始时间、当地日期、距离 km、运动秒数、全程秒/km、平均/最高心率 bpm、平均功率 W、平均步频 步/分钟。缺失字段不补零。")

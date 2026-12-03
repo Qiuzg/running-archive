@@ -24,23 +24,32 @@ final class HealthSyncViewModel: ObservableObject {
     @Published var token: String
     @Published private(set) var automaticEnabled: Bool
     @Published private(set) var lastSuccess: Date?
+    @Published private(set) var nextAutomaticCheck: Date?
+    @Published private(set) var pendingAutomaticCount = 0
+    @Published private(set) var automaticStatus = "请先保存服务器地址和令牌"
     private let defaults: UserDefaults
     private let dependencies: HealthSyncDependencies
     private let now: () -> Date
+    private let sleep: (TimeInterval) async throws -> Void
     private var savedURL: String
     private var savedToken: String
     private var automaticTask: Task<Void, Never>?
+    private var workTask: Task<Void, Never>?
     private var wakeTask: Task<Void, Never>?
     private var automaticQueued = false
     private var foreground = false
     private var nextCheck = Date.distantPast
     private var retryAfter = Date.distantPast
     private var failureCount = 0
+    private var automaticAuthorizationRequested = false
+    private var wakeGeneration = UUID()
 
-    init(defaults: UserDefaults, token: String, dependencies: HealthSyncDependencies, now: @escaping () -> Date = { .now }) {
+    init(defaults: UserDefaults, token: String, dependencies: HealthSyncDependencies, now: @escaping () -> Date = { .now },
+         sleep: @escaping (TimeInterval) async throws -> Void = { try await Task.sleep(for: .seconds($0)) }) {
         self.defaults = defaults
         self.dependencies = dependencies
         self.now = now
+        self.sleep = sleep
         savedURL = defaults.string(forKey: "serverURL") ?? RunningArchiveConfiguration.defaultServerURL
         serverURL = savedURL
         savedToken = token
@@ -49,6 +58,7 @@ final class HealthSyncViewModel: ObservableObject {
         lastSuccess = nil
         lastSuccess = defaults.object(forKey: "lastWorkoutSync." + scope) as? Date
         _ = syncedIDs()
+        updateAutomaticStatus()
     }
 
     var configured: Bool { !savedToken.isEmpty && (try? SyncAPI.endpoint(baseURL: savedURL)) != nil }
@@ -63,7 +73,10 @@ final class HealthSyncViewModel: ObservableObject {
             try dependencies.saveToken(secret)
             let endpointChanged = (try SyncAPI.endpoint(baseURL: url)) != (try? SyncAPI.endpoint(baseURL: savedURL))
             savedURL = url
-            if endpointChanged { lastSuccess = defaults.object(forKey: "lastWorkoutSync." + scope) as? Date }
+            if endpointChanged {
+                lastSuccess = defaults.object(forKey: "lastWorkoutSync." + scope) as? Date
+                previews = []; selectedIDs = []; pendingAutomaticCount = 0
+            }
             savedToken = secret
             defaults.set(url, forKey: "serverURL")
             serverURL = url
@@ -71,7 +84,10 @@ final class HealthSyncViewModel: ObservableObject {
             errorDetails = nil
             status = "设置已保存。自动同步首次补传最近7天，更早记录可手动选择。"
             retryAfter = .distantPast
+            failureCount = 0
             nextCheck = .distantPast
+            cancelWake()
+            updateAutomaticStatus()
             if schedule { requestAutomaticCheck(changed: true) }
             return true
         } catch { report(error); return false }
@@ -81,28 +97,36 @@ final class HealthSyncViewModel: ObservableObject {
         automaticEnabled = enabled
         defaults.set(enabled, forKey: "automaticWorkoutSync")
         if enabled { requestAutomaticCheck(changed: true) }
-        else { automaticQueued = false; wakeTask?.cancel(); wakeTask = nil }
+        else { automaticQueued = false; cancelWake() }
+        updateAutomaticStatus()
         // An in-flight server acknowledgement is still committed. Stop before the next record.
     }
 
     func setForeground(_ active: Bool) {
+        let becameActive = active && !foreground
         foreground = active
-        if active { requestAutomaticCheck(changed: true) }
-        else { wakeTask?.cancel(); wakeTask = nil }
+        if active { requestAutomaticCheck(changed: becameActive) }
+        else { cancelWake() }
+        updateAutomaticStatus()
     }
 
     func networkRecovered() {
-        wakeTask?.cancel(); wakeTask = nil
+        cancelWake()
         retryAfter = .distantPast
         requestAutomaticCheck(changed: true)
     }
 
     func requestAutomaticCheck(changed: Bool = false) {
-        guard foreground, automaticEnabled, configured else { return }
+        guard foreground, automaticEnabled, configured else { updateAutomaticStatus(); return }
         if changed { nextCheck = .distantPast }
+        // Preserve a notification arriving during either a manual or automatic operation.
+        if isWorking || automaticTask != nil {
+            if changed || now() >= nextCheck { automaticQueued = true }
+            return
+        }
         guard now() >= retryAfter else { scheduleWake(at: retryAfter); return }
-        guard now() >= nextCheck else { return }
-        if isWorking || automaticTask != nil { automaticQueued = true; return }
+        guard now() >= nextCheck else { scheduleWake(at: nextCheck); return }
+        cancelWake()
         automaticTask = Task { [weak self] in
             guard let self else { return }
             await self.checkAutomatically()
@@ -110,18 +134,50 @@ final class HealthSyncViewModel: ObservableObject {
             if self.automaticQueued {
                 self.automaticQueued = false
                 self.requestAutomaticCheck(changed: true)
+            } else {
+                self.scheduleWake(at: max(self.nextCheck, self.retryAfter))
             }
         }
     }
 
+    private func cancelWake() {
+        wakeTask?.cancel(); wakeTask = nil
+        wakeGeneration = UUID()
+        nextAutomaticCheck = nil
+    }
+
     private func scheduleWake(at date: Date) {
-        guard foreground, automaticEnabled else { return }
-        wakeTask?.cancel()
-        let delay = max(1, date.timeIntervalSince(now()))
+        guard foreground, automaticEnabled, configured else { cancelWake(); updateAutomaticStatus(); return }
+        let target = max(max(date, retryAfter), now())
+        if let nextAutomaticCheck, wakeTask != nil, nextAutomaticCheck >= retryAfter, nextAutomaticCheck <= target { updateAutomaticStatus(); return }
+        cancelWake()
+        let generation = wakeGeneration, sleep = sleep
+        let delay = max(0.1, target.timeIntervalSince(now()))
+        nextAutomaticCheck = target
+        updateAutomaticStatus()
         wakeTask = Task { [weak self] in
-            do { try await Task.sleep(for: .seconds(delay)) } catch { return }
-            self?.requestAutomaticCheck(changed: true)
+            do { try await sleep(delay) } catch { return }
+            guard let self, !Task.isCancelled, self.wakeGeneration == generation else { return }
+            self.wakeTask = nil
+            self.nextAutomaticCheck = nil
+            self.requestAutomaticCheck()
         }
+    }
+
+    private func updateAutomaticStatus() {
+        if !automaticEnabled { automaticStatus = "自动同步已关闭" }
+        else if !configured { automaticStatus = "请先保存服务器地址和令牌" }
+        else if !foreground { automaticStatus = "回到 App 后继续自动同步" }
+        else if isWorking { automaticStatus = status }
+        else if now() < retryAfter { automaticStatus = "同步未完成，稍后自动重试" }
+        else if pendingAutomaticCount > 0 { automaticStatus = "等待自动上传 \(pendingAutomaticCount) 条跑步" }
+        else { automaticStatus = "已开启，App 在前台时每分钟检查新增跑步" }
+    }
+
+    private func updatePendingAutomaticCount() {
+        let start = defaults.object(forKey: cutoffKey) as? Date
+            ?? Calendar.current.date(byAdding: .day, value: -7, to: now())!
+        pendingAutomaticCount = previews.filter { $0.date >= start && $0.date <= now() }.count
     }
 
     private var scope: String { (try? SyncAPI.endpoint(baseURL: savedURL).absoluteString) ?? savedURL }
@@ -154,28 +210,38 @@ final class HealthSyncViewModel: ObservableObject {
         let result = all.filter { !synced.contains($0.id) || (due[$0.id].map { $0 <= time } ?? false) }.sorted { $0.date > $1.date }
         previews = result
         selectedIDs.formIntersection(Set(result.map(\.id)))
+        updatePendingAutomaticCount()
         return result
     }
 
     private func checkAutomatically() async {
-        await work("正在检查新增跑步…") {
+        await work("正在检查新增跑步…") { [self] in
+            guard foreground, automaticEnabled, configured else { return }
             let time = now()
-            // Persist a fixed lower bound so an offline workout never ages out of a sliding 7-day window.
+            // Establish the lower bound even if authorization or the first query needs a later retry.
             let start = defaults.object(forKey: cutoffKey) as? Date ?? Calendar.current.date(byAdding: .day, value: -7, to: time)!
             defaults.set(start, forKey: cutoffKey)
+            if !automaticAuthorizationRequested {
+                try await dependencies.authorize()
+                automaticAuthorizationRequested = true
+            }
+            guard foreground, automaticEnabled else { return }
             let all = try await pending().filter { $0.date >= start && $0.date <= time }
             let ready = all.filter { ($0.endDate ?? $0.date.addingTimeInterval($0.duration)).addingTimeInterval(120) <= time }
             if ready.isEmpty { status = all.isEmpty ? "没有新增跑步需要上传。更早记录可手动补传。" : "跑步刚结束，等待健康数据写入后自动上传…" }
             else { try await upload(ready, automatic: true) }
-            nextCheck = time.addingTimeInterval(60)
-            if ready.count < all.count { scheduleWake(at: time.addingTimeInterval(120)) }
-            else if let due = verifications.values.filter({ $0 > time }).min() { scheduleWake(at: due) }
+            failureCount = 0
+            retryAfter = .distantPast
+            nextCheck = now().addingTimeInterval(60)
+            let settling = all.map { ($0.endDate ?? $0.date.addingTimeInterval($0.duration)).addingTimeInterval(120) }.filter { $0 > now() }
+            if let due = (settling + verifications.values.filter { $0 > now() }).min() { nextCheck = min(nextCheck, due) }
         }
     }
 
     func authorizeAndRefresh() async {
-        await work("正在请求健康数据权限…") {
+        await work("正在请求健康数据权限…") { [self] in
             try await dependencies.authorize()
+            automaticAuthorizationRequested = true
             let all = try await pending()
             selectedIDs = Set(all.prefix(30).map(\.id))
             status = all.isEmpty ? "没有发现未同步的跑步。" : "发现 \(all.count) 条未同步跑步，已预选最近 \(selectedIDs.count) 条。"
@@ -184,11 +250,12 @@ final class HealthSyncViewModel: ObservableObject {
     func selectAll() { selectedIDs = Set(previews.map(\.id)) }
     func clearSelection() { selectedIDs.removeAll() }
     func syncSelected() async {
-        guard !isWorking else { return }
-        guard saveSettings(schedule: false) else { return }
+        // A tap during a running upload waits for that acknowledgement instead of disappearing.
+        while let workTask { await workTask.value }
         let selected = previews.filter { selectedIDs.contains($0.id) }
         guard !selected.isEmpty else { status = "请至少选择一条跑步。"; return }
-        await work("正在读取路线和心率…") { try await upload(selected, automatic: false) }
+        guard saveSettings(schedule: false) else { return }
+        await work("正在读取路线和心率…") { [self] in try await upload(selected, automatic: false) }
     }
 
     private func upload(_ workouts: [WorkoutPreview], automatic: Bool) async throws {
@@ -202,6 +269,7 @@ final class HealthSyncViewModel: ObservableObject {
             try Task.checkCancellation()
             syncProgress = Double(index) / Double(workouts.count)
             status = "\(automatic ? "自动上传" : "上传")第 \(index + 1)/\(workouts.count) 条跑步…"
+            updateAutomaticStatus()
             var attemptedUpload = false
             do {
                 guard let payload = try await dependencies.payload(workout.id) else { throw SyncAPIError.server(0, "暂时无法读取运动，稍后重试") }
@@ -222,6 +290,7 @@ final class HealthSyncViewModel: ObservableObject {
                 defaults.set(Array(synced), forKey: key)
                 previews.removeAll { $0.id == workout.id }
                 selectedIDs.remove(workout.id)
+                updatePendingAutomaticCount()
                 completed += 1
                 if acknowledgement.status == "created" { created += 1 } else { updated += 1 }
                 heartRatePoints += payload.heartRateSamples.count
@@ -237,28 +306,34 @@ final class HealthSyncViewModel: ObservableObject {
         failureCount = 0
         retryAfter = .distantPast
         if automatic && !automaticEnabled { status += "自动同步已关闭。" }
-        if let due = verification.values.filter({ $0 > now() }).min() { scheduleWake(at: due) }
+        if let due = verification.values.filter({ $0 > now() }).min() { nextCheck = min(nextCheck, due) }
     }
     private func report(_ error: Error) {
         errorDetails = error.localizedDescription
         status = "同步未完成，已成功的记录已保留；可手动重试。"
     }
-    private func work(_ message: String, operation: () async throws -> Void) async {
-        guard !isWorking else { return }
+    private func work(_ message: String, operation: @escaping @MainActor () async throws -> Void) async {
+        while let workTask { await workTask.value }
         isWorking = true; errorDetails = nil; status = message
-        defer {
+        updateAutomaticStatus()
+        let task = Task { @MainActor in
+            do { try await operation() }
+            catch {
+                report(error)
+                failureCount += 1
+                retryAfter = now().addingTimeInterval(min(3600, 60 * pow(2, Double(min(failureCount - 1, 6)))))
+            }
             syncProgress = nil; isWorking = false
+            workTask = nil
             if automaticTask == nil, automaticQueued {
                 automaticQueued = false
                 requestAutomaticCheck(changed: true)
+            } else if automaticTask == nil {
+                scheduleWake(at: max(nextCheck, retryAfter))
             }
+            updateAutomaticStatus()
         }
-        do { try await operation() }
-        catch {
-            report(error)
-            failureCount += 1
-            retryAfter = now().addingTimeInterval(min(3600, 60 * pow(2, Double(min(failureCount - 1, 6)))))
-            scheduleWake(at: retryAfter)
-        }
+        workTask = task
+        await task.value
     }
 }

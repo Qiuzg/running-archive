@@ -17,13 +17,16 @@ final class AITrainingStore: ObservableObject {
     private let fileURL: URL
     private var retryTask: Task<Void, Never>?
     private let service: DeepSeekTrainingService
+    private let now: () -> Date
 
     var current: AIPlanRevision? { state.effectiveRevision }
     var key: String { KeychainStore.read("deepseekAPIKey") }
     var configured: Bool { state.configuration.enabled && !key.isEmpty }
 
-    init(fileURL: URL? = nil, deferLoading: Bool = false, service: DeepSeekTrainingService = DeepSeekTrainingService()) {
+    init(fileURL: URL? = nil, deferLoading: Bool = false, service: DeepSeekTrainingService = DeepSeekTrainingService(),
+         now: @escaping () -> Date = { .now }) {
         self.service = service
+        self.now = now
         self.fileURL = fileURL ?? URL.applicationSupportDirectory
             .appending(path: "RunningArchive", directoryHint: .isDirectory).appending(path: "ai-training-v1.json")
         guard !deferLoading else { readable = false; return }
@@ -92,27 +95,68 @@ final class AITrainingStore: ObservableObject {
         try await service.availableModels(configuration: configuration, key: key)
     }
 
+    @discardableResult func saveCourse(name: String, session: AITrainingSession, replacing id: String? = nil) throws -> String {
+        var next = state
+        let savedID = try next.saveCourse(name: name, session: session, replacing: id)
+        try persist(next)
+        return savedID
+    }
+
+    func deleteCourse(id: String) throws {
+        var next = state
+        next.deleteCourse(id: id)
+        try persist(next)
+    }
+
+    func scheduleCourse(id: String, on day: String, replacing expected: AITrainingSession?, allowRaceOverride: Bool) throws {
+        var next = state
+        try next.scheduleCourse(id: id, on: day, replacing: expected, allowRaceOverride: allowRaceOverride)
+        next.nextRetry = nil
+        try persist(next)
+        scheduleDidChange()
+    }
+
     func editSession(originalDate: String, session: AITrainingSession) throws {
         var next = state
         try next.editSession(originalDate: originalDate, session: session)
+        next.nextRetry = nil
         try persist(next)
-        Task { await syncWatch() }
+        scheduleDidChange()
     }
 
     func restoreAISession(on day: String) throws {
-        guard let date = AIDate.parse(day, calendar: AIDate.localCalendar), date >= AIDate.localCalendar.startOfDay(for: .now),
+        guard state.revisions.last?.plan.sessions.contains(where: { $0.date == day }) == true,
+              let date = AIDate.parse(day, calendar: AIDate.localCalendar), date >= AIDate.localCalendar.startOfDay(for: .now),
               !state.completed.contains(where: { $0.id == day }) else {
             throw AITrainingError.invalid("已完成或过去的训练不能替换。")
         }
         var next = state
         next.manualOverrides?.removeAll { $0.session.date == day }
+        next.nextRetry = nil
         try persist(next)
+        scheduleDidChange()
+    }
+
+    func previewScheduleAdjustment(_ operation: TrainingScheduleAdjustmentOperation) throws -> TrainingScheduleAdjustmentPreview {
+        try state.previewScheduleAdjustment(operation)
+    }
+
+    func applyScheduleAdjustment(_ preview: TrainingScheduleAdjustmentPreview, replaceExisting: Bool = false,
+                                 allowRaceOverride: Bool = false) throws {
+        var next = state
+        try next.applyScheduleAdjustment(preview, replaceExisting: replaceExisting, allowRaceOverride: allowRaceOverride)
+        next.nextRetry = nil
+        try persist(next)
+        scheduleDidChange()
+    }
+
+    private func scheduleDidChange() {
         Task { await syncWatch() }
+        if configured && state.configuration.automatic { RunningArchiveRuntime.shared.scheduleAnalysis() }
     }
 
     func syncWatch(requestAuthorization: Bool = false) async {
-        guard let current else { return }
-        await RunningArchiveRuntime.shared.watch.sync(sessions: current.plan.sessions,
+        await RunningArchiveRuntime.shared.watch.sync(sessions: state.watchSessions(),
             completed: state.completedCurrentDates, requestAuthorization: requestAuthorization)
     }
 
@@ -144,13 +188,13 @@ final class AITrainingStore: ObservableObject {
 
     func generate(archive: ArchiveStore, journal: TrainingJournal, force: Bool = false) async {
         guard !isWorking, readable, configured, force || state.configuration.automatic else { return }
-        if !force, let retry = state.nextRetry, retry > .now { return }
+        if !force, let retry = state.nextRetry, retry > self.now() { return }
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = .current
         calendar.firstWeekday = 2
-        let now = Date.now
+        let now = self.now()
         let cutoff = calendar.date(byAdding: .day, value: -42, to: calendar.startOfDay(for: now))!
-        let activities = archive.activities.filter { $0.date >= cutoff && $0.date <= now }.sorted { $0.date < $1.date }
+        let activities = archive.analysisActivities.filter { $0.date >= cutoff && $0.date <= now }.sorted { $0.date < $1.date }
         guard !activities.isEmpty else {
             status = "请先读取近期跑步记录，再生成训练计划。"
             return
@@ -176,8 +220,9 @@ final class AITrainingStore: ObservableObject {
             await RunningArchiveRuntime.shared.analytics.prepareHeartRateProfile(archive: archive, authorize: UIApplication.shared.applicationState == .active)
             try reconcileSessions(activities: archive.activities, calendar: calendar)
             let journalSnapshot = journal.data
-            let feedback = TrainingFeedback.shared(activities: activities, journal: journalSnapshot, now: now, calendar: calendar)
-            let signature = try triggerFingerprint(activities: activities, records: AIPersonalRecord.collect(activities: archive.activities, journal: journalSnapshot, calendar: calendar), feedback: feedback)
+            let signature = try triggerFingerprint(activities: activities, records: AIPersonalRecord.collect(activities: archive.analysisActivities, journal: journalSnapshot, calendar: calendar),
+                analysisIDs: Set(archive.analysisActivities.map(\.id)),
+                fixedSchedule: try planningFixedSchedule(archive: archive, now: now, calendar: calendar))
             let expired = (current?.plan.sessions.map(\.date).max() ?? "") < AIDate.key(now, calendar: calendar)
             guard force || expired || signature != state.lastFingerprint else { return }
             isWorking = true
@@ -186,8 +231,17 @@ final class AITrainingStore: ObservableObject {
             defer { isWorking = false }
             let input = try await makeInput(archive: archive, journal: journalSnapshot, activities: activities, now: now, calendar: calendar)
             try Task.checkCancellation()
-            guard (input.subjective_feedback ?? []) == TrainingFeedback.shared(activities: activities, journal: journal.data, now: .now, calendar: calendar) else {
-                status = "跑后反馈已更新，正在改用最新反馈。"
+            guard planningWindowMatches(input, archive: archive) else {
+                status = "日期或当天跑步已更新，正在重新安排后续七天。"
+                RunningArchiveRuntime.shared.scheduleAnalysis(force: true)
+                return
+            }
+            let preparedActivities = archive.analysisActivities.filter { $0.date >= cutoff && $0.date <= self.now() }.sorted { $0.date < $1.date }
+            guard signature == (try triggerFingerprint(activities: preparedActivities,
+                records: AIPersonalRecord.collect(activities: archive.analysisActivities, journal: journal.data, calendar: calendar),
+                analysisIDs: Set(archive.analysisActivities.map(\.id)),
+                fixedSchedule: try planningFixedSchedule(archive: archive, now: now, calendar: calendar))) else {
+                status = "跑步、固定课程或分析设置已更新，正在改用最新数据。"
                 RunningArchiveRuntime.shared.scheduleAnalysis()
                 return
             }
@@ -197,29 +251,42 @@ final class AITrainingStore: ObservableObject {
             guard plan.schema_version == 2 else {
                 throw AITrainingError.invalid("模型没有返回新版可执行分段，原计划已保留，请重试。")
             }
-            let start = AIDate.parse(input.plan_start, calendar: calendar)!
-            try plan.validate(profile: state.profile, start: start, evidenceIDs: input.evidenceIDs, calendar: calendar)
-            try plan.validateAnalysis(input.training_analysis)
-            try plan.validateFeedback(input.subjective_feedback ?? [])
-            let currentActivities = archive.activities.filter { $0.date >= cutoff && $0.date <= .now }.sorted { $0.date < $1.date }
-            let currentSignature = try triggerFingerprint(activities: currentActivities, records: AIPersonalRecord.collect(activities: archive.activities, journal: journal.data, calendar: calendar),
-                feedback: TrainingFeedback.shared(activities: currentActivities, journal: journal.data, now: .now, calendar: calendar))
+            guard planningWindowMatches(input, archive: archive) else {
+                status = "日期或当天跑步已更新，本次旧计划未保存。"
+                RunningArchiveRuntime.shared.scheduleAnalysis(force: true)
+                return
+            }
+            let fixedSchedule = try planningFixedSchedule(archive: archive, now: self.now(), calendar: calendar)
+            let currentActivities = archive.analysisActivities.filter { $0.date >= cutoff && $0.date <= self.now() }.sorted { $0.date < $1.date }
+            let currentSignature = try triggerFingerprint(activities: currentActivities, records: AIPersonalRecord.collect(activities: archive.analysisActivities, journal: journal.data, calendar: calendar),
+                analysisIDs: Set(archive.analysisActivities.map(\.id)),
+                fixedSchedule: fixedSchedule)
             guard signature == currentSignature else {
-                status = "跑步、反馈或分析校准已更新，本次旧快照未覆盖计划。"
+                status = "跑步、固定课程或分析设置已更新，本次旧快照未覆盖计划。"
                 RunningArchiveRuntime.shared.scheduleAnalysis()
                 return
             }
+            let start = AIDate.parse(input.plan_start, calendar: calendar)!
+            // Only execution fields must match the model echo. Preserve original local wording and evidence identity.
+            plan = try plan.preservingFixedSchedule(fixedSchedule)
+            try plan.validate(profile: state.profile, start: start, evidenceIDs: input.evidenceIDs, calendar: calendar,
+                              fixedSessions: fixedSchedule.sessions)
+            try plan.validatePresentation(fixedSessions: fixedSchedule.sessions)
+            try plan.validateAnalysis(input.training_analysis, fixedSessions: fixedSchedule.sessions)
+            let spacingNotes = try plan.validateScheduleSpacing(fixedSchedule, calendar: calendar)
+            plan.limitations += spacingNotes.filter { !plan.limitations.contains($0) }
+            try plan.validateFeedback([])
             plan.sessions.sort { $0.date < $1.date }
             var next = state
             next.revisions.append(AIPlanRevision(createdAt: now, model: state.configuration.model,
-                promptVersion: AITrainingPrompt.version, inputFingerprint: try input.fingerprint(), plan: plan, analysisContext: input.training_analysis, feedbackContext: input.subjective_feedback, profileContext: input.profile))
+                promptVersion: AITrainingPrompt.version, inputFingerprint: try input.fingerprint(), plan: plan, analysisContext: input.training_analysis, feedbackContext: nil, profileContext: input.profile, fixedScheduleContext: fixedSchedule))
             // Completed sessions have their own durable history and are never discarded with revisions.
             if next.revisions.count > 30 { next.revisions.removeFirst(next.revisions.count - 30) }
             next.lastFingerprint = signature
-            next.lastSuccess = .now
+            next.lastSuccess = self.now()
             next.nextRetry = nil
             next.lastError = nil
-            next.manualOverrides = next.manualOverrides?.filter { $0.session.date >= AIDate.key(now, calendar: calendar) }
+            // Keep past manual courses for calendar review and exact completion matching.
             try persist(next)
             status = "计划已更新"
             await syncWatch()
@@ -230,23 +297,45 @@ final class AITrainingStore: ObservableObject {
             status = "更新未完成，已保留原计划。"
             var next = state
             next.lastError = error.localizedDescription
-            next.nextRetry = .now.addingTimeInterval(300)
+            next.nextRetry = self.now().addingTimeInterval(300)
             try? persist(next)
         }
     }
 
-    private func triggerFingerprint(activities: [ArchiveActivity], records: [AIPersonalRecord], feedback: [RunSubjectiveFeedback]) throws -> String {
+    private func triggerFingerprint(activities: [ArchiveActivity], records: [AIPersonalRecord], analysisIDs: Set<String>,
+                                    fixedSchedule: AIFixedScheduleContext) throws -> String {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
-        let settings = try encoder.encode(state.profile) + encoder.encode(state.configuration) + encoder.encode(records) + encoder.encode(feedback) + Data((AITrainingPrompt.version + ":analysis=" + RunningArchiveRuntime.shared.analytics.calibration.key + ":context=" + String(UserDefaults.standard.bool(forKey: "healthAIContextAuthorization-v1"))).utf8)
+        let settings = try encoder.encode(state.profile) + encoder.encode(state.configuration) + encoder.encode(records) + encoder.encode(analysisIDs.sorted()) + encoder.encode(fixedSchedule) + Data((AITrainingPrompt.version + ":analysis=" + RunningArchiveRuntime.shared.analytics.calibration.key + ":context=" + String(UserDefaults.standard.bool(forKey: "healthAIContextAuthorization-v1"))).utf8)
         let runs = activities.map { TrainingAnalysisMath.signature($0) }.joined(separator: "|")
         return SHA256.hash(data: settings + Data(runs.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
+    private func planningWindowMatches(_ input: AITrainingInput, archive: ArchiveStore) -> Bool {
+        let calendar = AIDate.localCalendar, time = now()
+        let today = calendar.startOfDay(for: time)
+        let ranToday = archive.activities.contains { calendar.isDate($0.date, inSameDayAs: today) }
+        let start = calendar.date(byAdding: .day, value: ranToday ? 1 : 0, to: today)!
+        return input.time_zone == calendar.timeZone.identifier
+            && input.today == AIDate.key(today, calendar: calendar)
+            && input.plan_start == AIDate.key(start, calendar: calendar)
+            && input.plan_end == AIDate.key(calendar.date(byAdding: .day, value: 6, to: start)!, calendar: calendar)
+    }
+
+    private func planningFixedSchedule(archive: ArchiveStore, now: Date, calendar: Calendar) throws -> AIFixedScheduleContext {
+        let today = calendar.startOfDay(for: now)
+        let ranToday = archive.activities.contains { calendar.isDate($0.date, inSameDayAs: today) }
+        let start = calendar.date(byAdding: .day, value: ranToday ? 1 : 0, to: today)!
+        return try AIFixedScheduleContext(state: state, start: start, now: now, calendar: calendar)
+    }
+
     func makeInput(archive: ArchiveStore, journal: JournalData, activities: [ArchiveActivity], now: Date, calendar: Calendar) async throws -> AITrainingInput {
+        let fixedSchedule = try planningFixedSchedule(archive: archive, now: now, calendar: calendar)
+        let allowedIDs = Set(archive.analysisActivities.map(\.id))
+        let activities = activities.filter { allowedIDs.contains($0.id) }
         let today = calendar.startOfDay(for: now)
         // A finished workout today is context, never an instruction to repeat today's session.
-        let ranToday = activities.contains { calendar.isDate($0.date, inSameDayAs: today) }
+        let ranToday = archive.activities.contains { calendar.isDate($0.date, inSameDayAs: today) }
         let start = calendar.date(byAdding: .day, value: ranToday ? 1 : 0, to: today)!
         let lookback = calendar.date(byAdding: .day, value: -42, to: today)!
         let summaries = activities.map { item -> AIWorkoutSummary in
@@ -271,7 +360,7 @@ final class AITrainingStore: ObservableObject {
         let analytics = RunningArchiveRuntime.shared.analytics
         await analytics.prepareHeartRateProfile(archive: archive)
         analytics.updateSummaries(archive.activities)
-        var details: [AIWorkoutDetail] = [], notes: [String] = ["伤病与个人阈值未提供；心率是否已校准见 training_analysis，恢复背景使用系统记录，主观疲劳仅来自明确授权的 subjective_feedback，二者不得混算。", "缺失字段表示未记录或不可读取，不代表零。"]
+        var details: [AIWorkoutDetail] = [], notes: [String] = ["伤病与个人阈值未提供；心率是否已校准见 training_analysis。恢复背景仅描述可用的系统记录，不据此推断当前主观疲劳。", "缺失字段表示未记录或不可读取，不代表零。"]
         for activity in activities.suffix(3) {
             try Task.checkCancellation()
             do {
@@ -290,7 +379,7 @@ final class AITrainingStore: ObservableObject {
         let recovery = await archive.trainingContext(now: now, calendar: calendar, days: 56)
         analytics.ingestRecovery(recovery)
         analytics.flush()
-        let analysisContext = analytics.context(activities: archive.activities, now: now, recovery: recovery)
+        let analysisContext = analytics.context(activities: archive.analysisActivities, now: now, recovery: recovery)
         return AITrainingInput(task: "analyze_runs_and_generate_plan",
             time_zone: calendar.timeZone.identifier, today: AIDate.key(today, calendar: calendar),
             plan_start: AIDate.key(start, calendar: calendar),
@@ -301,9 +390,10 @@ final class AITrainingStore: ObservableObject {
             references: selectedReferences.map {
                 AIReferenceMetric(metric: $0.metric, date: $0.date, value: $0.value, unit: $0.unit, method: $0.method)
             },
-            personal_records: AIPersonalRecord.collect(activities: archive.activities, journal: journal, calendar: calendar),
+            personal_records: AIPersonalRecord.collect(activities: archive.analysisActivities, journal: journal, calendar: calendar),
             recovery_context: recovery, data_notes: notes, training_analysis: analysisContext,
-            subjective_feedback: TrainingFeedback.shared(activities: activities, journal: journal, now: now, calendar: calendar))
+            subjective_feedback: nil, fixed_sessions: fixedSchedule.requestSessions,
+            nearby_fixed_sessions: fixedSchedule.requestNearby)
     }
 
     nonisolated static func detail(_ workout: ExportWorkout, id: String) -> AIWorkoutDetail {
@@ -365,17 +455,19 @@ final class RunningArchiveRuntime {
     private var preparation: Task<Void, Never>?
 
     private init() {
-        journal.onFeedbackChange = { [weak self] old, new in
+        journal.onAnalysisScopeChange = { [weak self] _, _ in
             guard let self else { return }
-            let now = Date.now, calendar = AIDate.localCalendar
-            let before = TrainingFeedback.shared(activities: self.archive.activities, journal: old, now: now, calendar: calendar)
-            let after = TrainingFeedback.shared(activities: self.archive.activities, journal: new, now: now, calendar: calendar)
-            guard before != after else { return }
-            // Revoke/replace in-flight input immediately; private-only edits do not trigger cloud work.
             self.analysisTask?.cancel()
+            self.applyParticipation()
             self.training.clearRetryDelay()
             self.scheduleAnalysis()
         }
+    }
+
+    private func applyParticipation() {
+        archive.setParticipation(statisticsExcluded: journal.data.excludedStatisticsIDs,
+            analysisExcluded: journal.data.excludedAnalysisIDs, recordsExcluded: journal.data.excludedRecordIDs)
+        analytics.setExcludedActivityIDs(journal.data.excludedAnalysisIDs, activities: archive.activities)
     }
 
     func prepare() async {
@@ -385,6 +477,7 @@ final class RunningArchiveRuntime {
             async let trainingReady: Void = training.restore()
             async let analyticsReady: Void = analytics.restore()
             _ = await (journalReady, trainingReady, analyticsReady)
+            applyParticipation()
         }
         preparation = work
         await work.value
@@ -418,7 +511,9 @@ final class RunningArchiveRuntime {
     }
 
     func refresh(authorize: Bool, scanRoutes: Bool = true, force: Bool = false, changed: Bool = false) async {
+        if changed { archive.healthDataDidChange() }
         await prepare()
+        if changed { sync.requestAutomaticCheck(changed: true) }
         await refreshGate.refresh(ArchiveRefreshRequest(authorize: authorize, scanRoutes: scanRoutes, force: force, changed: changed)) { [self] request in
             await archive.load(force: true, authorize: request.authorize, scanRoutes: request.scanRoutes)
             if request.authorize, training.configured {
@@ -458,6 +553,7 @@ final class RunningArchiveRuntime {
                     scheduleAnalysis(force: forceNext)
                 }
             }
+            await prepare()
             await training.generate(archive: archive, journal: journal, force: force)
         }
     }

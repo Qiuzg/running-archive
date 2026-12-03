@@ -14,7 +14,7 @@ struct ShareHubView: View {
             switch navigation.shareScope {
             case .run: ShareStudioView(initialActivity: navigation.shareActivity)
             case .month:
-                MonthlyReviewView(month: Calendar.current.dateInterval(of: .month, for: archive.activities.map(\.date).max() ?? .now)!.start)
+                MonthlyReviewView(month: Calendar.current.dateInterval(of: .month, for: archive.statisticsActivities.map(\.date).max() ?? .now)!.start)
             case .year: YearlyReviewView()
             }
         }
@@ -33,8 +33,8 @@ struct YearlyReviewView: View {
     @EnvironmentObject private var store: ArchiveStore
     @State var year = Calendar.current.component(.year, from: .now)
     @State private var sharing = false
-    private var report: YearlyReport { YearlyReport(year: year, activities: store.activities) }
-    private var years: [Int] { Array(Set(store.activities.map { Calendar.current.component(.year, from: $0.date) })).sorted(by: >) }
+    private var report: YearlyReport { YearlyReport(year: year, activities: store.statisticsActivities) }
+    private var years: [Int] { Array(Set(store.statisticsActivities.map { Calendar.current.component(.year, from: $0.date) })).sorted(by: >) }
 
     var body: some View {
         ScrollView {
@@ -93,56 +93,150 @@ struct YearlyReviewView: View {
 struct YearlyPoster: View {
     let report: YearlyReport
     let dark: Bool
-    private var ink: Color { dark ? Color(red: 0.94, green: 0.96, blue: 0.94) : Color(red: 0.08, green: 0.15, blue: 0.17) }
+    var content = PeriodShareContent.standard
+    private var ink: Color { dark ? Color(red: 0.93, green: 0.95, blue: 0.93) : Color(red: 0.08, green: 0.15, blue: 0.17) }
     private var paper: Color { dark ? Color(red: 0.045, green: 0.09, blue: 0.105) : Color(red: 0.975, green: 0.967, blue: 0.945) }
+    private var accent: Color { Color(red: 0.94, green: 0.34, blue: 0.22) }
+    private var peak: MonthlyReport? { report.months.filter { $0.distance > 0 }.max { $0.distance < $1.distance } }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
-                Circle().fill(RunTheme.accent).frame(width: 10, height: 10)
-                Text("RUNNING ARCHIVE").font(.system(size: 22, weight: .semibold)).tracking(3)
+                HStack(spacing: 14) {
+                    Circle().fill(accent).frame(width: 9, height: 9)
+                    Text("RUNNING ARCHIVE").font(.system(size: 17, weight: .semibold)).tracking(3.3)
+                }
                 Spacer()
-                Text("年度跑步").font(.system(size: 24))
-            }.foregroundStyle(ink.opacity(0.75))
-            Text(String(report.year)).font(.system(size: 76, weight: .bold)).padding(.top, 50)
-            Text(report.cutoffText).font(.system(size: 24)).foregroundStyle(ink.opacity(0.58)).padding(.top, 12)
-            HStack(alignment: .firstTextBaseline, spacing: 20) {
-                Text(String(format: "%.1f", report.distance)).font(.system(size: 138, weight: .bold, design: .rounded)).tracking(-5)
-                    .lineLimit(1).minimumScaleFactor(0.6)
-                Text("km").font(.system(size: 38, weight: .medium)).foregroundStyle(RunTheme.accent)
-            }.padding(.top, 35)
+                Text(String(report.year)).font(.system(size: 20, weight: .medium).monospacedDigit()).opacity(0.6)
+            }.padding(.bottom, 51)
+            if content.summary {
+            HStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 18) {
+                    Text("这一年，跑过的四季").font(.system(size: 43, weight: .medium))
+                    HStack(alignment: .firstTextBaseline, spacing: 14) {
+                        Text(String(format: "%.1f", report.distance))
+                            .font(.system(size: 120, weight: .medium, design: .rounded)).tracking(-4.5)
+                            .lineLimit(1).minimumScaleFactor(0.6)
+                        Text("km").font(.system(size: 33)).foregroundStyle(accent)
+                    }
+                }
+                Spacer(minLength: 24)
+                VStack(alignment: .trailing, spacing: 12) {
+                    Text("年度记录").font(.system(size: 20)).opacity(0.55)
+                    Text("\(report.activities.count) 次跑步").font(.system(size: 31, weight: .medium))
+                    Text("\(report.activeDays) 个跑步日").font(.system(size: 21)).opacity(0.6)
+                }.padding(.top, 14)
+            }.padding(.bottom, 42)
+            } else {
+                Text("\(String(report.year)) 年跑步手记").font(.system(size: 43, weight: .medium)).padding(.bottom, 42)
+            }
+            if content.trend {
+            Rectangle().fill(ink.opacity(0.14)).frame(height: 1)
             HStack {
-                posterMetric("跑步次数", "\(report.activities.count) 次")
+                Text("每月跑量").font(.system(size: 24, weight: .medium))
+                Text("/ km").font(.system(size: 18)).opacity(0.5)
+                Spacer()
+                if let peak {
+                    Circle().fill(accent).frame(width: 9, height: 9)
+                    Text("\(peak.monthNumber) 月跑量最多").font(.system(size: 17)).opacity(0.6)
+                }
+            }.padding(.top, 39)
+            monthlyBars.frame(height: 470).padding(.top, 24)
+            HStack {
+                Text("01—12 月").font(.system(size: 17).monospacedDigit())
+                Spacer()
+                Text(report.cutoffText).font(.system(size: 17))
+            }.opacity(0.48).padding(.top, 15).padding(.bottom, 45)
+            }
+            if content.metrics {
+            HStack(alignment: .top, spacing: 30) {
                 posterMetric("累计用时", report.durationText)
-                posterMetric("平均配速", report.paceText + " /km")
-            }.padding(.top, 30)
-            Rectangle().fill(ink.opacity(0.15)).frame(height: 1).padding(.top, 35)
-            Text("每月跑量 · km").font(.system(size: 24, weight: .medium)).foregroundStyle(ink.opacity(0.6)).padding(.top, 35)
-            HStack(alignment: .bottom, spacing: 15) {
-                ForEach(report.months, id: \.key) { month in
-                    VStack(spacing: 14) {
-                        Text(month.distance > 0 ? String(format: "%.0f", month.distance) : "").font(.system(size: 18, weight: .medium))
-                            .foregroundStyle(ink.opacity(0.65)).lineLimit(1).minimumScaleFactor(0.65)
-                        RoundedRectangle(cornerRadius: 9).fill(RunTheme.route.opacity(month.distance > 0 ? 1 : 0.15))
-                            .frame(height: max(4, 380 * month.distance / max(report.months.map(\.distance).max() ?? 1, 1)))
-                        Text("\(month.monthNumber)").font(.system(size: 22, weight: .medium)).foregroundStyle(ink.opacity(0.55))
-                    }.frame(maxWidth: .infinity)
-                }
-            }.frame(height: 460, alignment: .bottom)
-            Spacer(minLength: 30)
-            HStack {
-                Text("\(report.activeDays) 个跑步日").font(.system(size: 27, weight: .medium))
+                posterMetric("平均配速", report.paceText, unit: "/km")
+                posterMetric("最长单次", report.longest.map { String(format: "%.2f", $0.distanceKm) } ?? "—", unit: "km")
+            }
+            .padding(.top, 36)
+            .overlay(alignment: .top) { Rectangle().fill(ink.opacity(0.14)).frame(height: 1) }
+            }
+            if content.details { monthlyDetails.padding(.top, 36) }
+            if content == .standard { Spacer(minLength: 30) }
+            else { Color.clear.frame(height: 36) }
+            HStack(alignment: .lastTextBaseline) {
+                Text("YEARLY JOURNAL").font(.system(size: 15, weight: .medium)).tracking(3)
                 Spacer()
-                if let longest = report.longest {
-                    Text(String(format: "最长单次 %.2f km", longest.distanceKm)).font(.system(size: 27, weight: .medium))
-                }
-            }.foregroundStyle(ink.opacity(0.7))
-        }.padding(64).frame(width: 1080, height: 1440).foregroundStyle(ink).background(paper)
+                Text("\(String(report.year)) 年跑步手记").font(.system(size: 17))
+            }.opacity(0.45)
+        }
+        .padding(66).frame(width: 1080, height: content == .standard ? 1440 : nil)
+        .foregroundStyle(ink).background(paper)
+        .environment(\.colorScheme, dark ? .dark : .light)
     }
-    private func posterMetric(_ title: String, _ value: String) -> some View {
-        VStack(alignment: .leading, spacing: 13) {
-            Text(title).font(.system(size: 23)).foregroundStyle(ink.opacity(0.6))
-            Text(value).font(.system(size: 30, weight: .semibold)).lineLimit(1).minimumScaleFactor(0.7)
+
+    private var monthlyDetails: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            Rectangle().fill(ink.opacity(0.14)).frame(height: 1)
+            Text("月份明细").font(.system(size: 24, weight: .medium)).padding(.top, 12)
+            HStack {
+                Text("月份").frame(width: 110, alignment: .leading)
+                Text("次数").frame(width: 120, alignment: .trailing)
+                Text("用时").frame(maxWidth: .infinity, alignment: .trailing)
+                Text("距离 / km").frame(width: 180, alignment: .trailing)
+            }.font(.system(size: 18)).opacity(0.5)
+            ForEach(report.months.filter { $0.start <= report.cutoff }, id: \.key) { month in
+                HStack {
+                    Text("\(month.monthNumber) 月").frame(width: 110, alignment: .leading)
+                    Text("\(month.activities.count)").frame(width: 120, alignment: .trailing)
+                    Text(periodShareDuration(month.activities)).frame(maxWidth: .infinity, alignment: .trailing)
+                    Text(String(format: "%.1f", month.distance)).frame(width: 180, alignment: .trailing)
+                }.font(.system(size: 23).monospacedDigit()).padding(.vertical, 5)
+            }
+            Text(report.cutoffText).font(.system(size: 17)).opacity(0.5)
+        }
+    }
+
+    private var monthlyBars: some View {
+        Canvas { context, size in
+            let maximum = report.months.map(\.distance).max() ?? 0
+            let step = max(25, ceil(maximum / 4 / 25) * 25)
+            let ceiling = max(step, ceil(maximum / step) * step)
+            let plot = CGRect(x: 58, y: 42, width: size.width - 64, height: size.height - 84)
+            let slot = plot.width / 12
+            for tick in stride(from: 0.0, through: ceiling, by: step) {
+                let y = plot.maxY - tick / ceiling * plot.height
+                var line = Path()
+                line.move(to: CGPoint(x: plot.minX, y: y))
+                line.addLine(to: CGPoint(x: plot.maxX, y: y))
+                context.stroke(line, with: .color(ink.opacity(tick == 0 ? 0.18 : 0.07)), lineWidth: 1)
+                context.draw(Text(String(format: "%.0f", tick)).font(.system(size: 15)).foregroundStyle(ink.opacity(0.45)),
+                             at: CGPoint(x: plot.minX - 12, y: y), anchor: .trailing)
+            }
+            for month in report.months {
+                let x = plot.minX + (Double(month.monthNumber) - 0.5) * slot
+                let future = month.start > report.cutoff
+                let color = month.distance == maximum && maximum > 0 ? accent : Color(red: 0.29, green: 0.57, blue: 0.55)
+                if month.distance > 0 {
+                    let height = month.distance / ceiling * plot.height
+                    let rect = CGRect(x: x - 15, y: plot.maxY - height, width: 30, height: height)
+                    context.fill(Path(roundedRect: rect, cornerRadius: 5), with: .color(color))
+                    context.draw(Text(String(format: "%.0f", month.distance)).font(.system(size: 17, weight: .medium)).foregroundStyle(ink.opacity(0.8)),
+                                 at: CGPoint(x: x, y: rect.minY - 19))
+                } else {
+                    context.draw(Text(future ? "—" : "0").font(.system(size: 16)).foregroundStyle(ink.opacity(0.35)),
+                                 at: CGPoint(x: x, y: plot.maxY - 18))
+                }
+                context.draw(Text(String(format: "%02d", month.monthNumber)).font(.system(size: 16).monospacedDigit()).foregroundStyle(ink.opacity(future ? 0.28 : 0.6)),
+                             at: CGPoint(x: x, y: plot.maxY + 27))
+            }
+        }
+    }
+
+    private func posterMetric(_ title: String, _ value: String, unit: String = "") -> some View {
+        VStack(alignment: .leading, spacing: 20) {
+            Text(title).font(.system(size: 18)).opacity(0.55)
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(value).font(.system(size: 43, weight: .medium, design: .rounded))
+                    .lineLimit(1).minimumScaleFactor(0.65)
+                if !unit.isEmpty { Text(unit).font(.system(size: 18)).opacity(0.55) }
+            }
         }.frame(maxWidth: .infinity, alignment: .leading)
     }
 }
@@ -151,6 +245,7 @@ struct YearlyShareView: View {
     @Environment(\.dismiss) private var dismiss
     let report: YearlyReport
     @State private var dark = false
+    @State private var content = PeriodShareContent.standard
     @State private var image: UIImage?
     @State private var showingShare = false
     @State private var saving = false
@@ -160,11 +255,12 @@ struct YearlyShareView: View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 20) {
-                    Picker("配色", selection: $dark) { Text("暖白").tag(false); Text("深色").tag(true) }.pickerStyle(.segmented)
+                    Picker("配色", selection: Binding(get: { dark }, set: { image = nil; dark = $0 })) { Text("暖白").tag(false); Text("深绿").tag(true) }.pickerStyle(.segmented)
+                    PeriodShareContentPicker(content: Binding(get: { content }, set: { image = nil; content = $0 }), period: .year)
                     if let image {
                         Image(uiImage: image).resizable().scaledToFit().clipShape(RoundedRectangle(cornerRadius: 16))
                     } else { ProgressView().frame(height: 300) }
-                    Text("3:4 年度海报 · \(report.cutoffText)").font(.caption).foregroundStyle(.secondary)
+                    Text((content == .standard ? "3:4 年度海报" : "按所选内容调整海报高度") + " · " + report.cutoffText).font(.caption).foregroundStyle(.secondary)
                     HStack {
                         Button {
                             guard let image else { return }
@@ -182,11 +278,11 @@ struct YearlyShareView: View {
                 }.padding(20)
             }.background(RunTheme.page).navigationTitle("分享年度数据").navigationBarTitleDisplayMode(.inline)
                 .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } } }
-                .task(id: dark) {
+                .task(id: PeriodShareRenderKey(dark: dark, content: content)) {
                     image = nil
                     await Task.yield()
                     guard !Task.isCancelled else { return }
-                    let renderer = ImageRenderer(content: YearlyPoster(report: report, dark: dark))
+                    let renderer = ImageRenderer(content: YearlyPoster(report: report, dark: dark, content: content))
                     renderer.scale = 1.5
                     image = renderer.uiImage
                     if image == nil { message = "图片生成失败，请重试。" }
@@ -206,4 +302,49 @@ private func saveReportImage(_ image: UIImage) async throws {
         throw AITrainingError.invalid("请在系统设置中允许添加照片，然后重试。")
     }
     try await PHPhotoLibrary.shared().performChanges { PHAssetChangeRequest.creationRequestForAsset(from: image) }
+}
+
+
+struct PeriodShareRenderKey: Hashable {
+    let dark: Bool
+    let content: PeriodShareContent
+}
+
+struct PeriodShareContentPicker: View {
+    enum Period { case month, year }
+    @Binding var content: PeriodShareContent
+    let period: Period
+    var body: some View {
+        DisclosureGroup("显示内容") {
+            VStack(alignment: .leading, spacing: 14) {
+                option("跑量、次数与活跃天数", key: \.summary)
+                option(period == .month ? "每日跑量图" : "每月跑量图", key: \.trend)
+                option("用时、配速与最长记录", key: \.metrics)
+                option(period == .month ? "每日明细" : "月份明细", key: \.details)
+                Text("至少保留一项。关闭内容后海报自动收紧，不保留空白区域。")
+                    .font(.caption).foregroundStyle(.secondary)
+                Button("恢复默认内容") { content = .standard }.font(.caption)
+            }.padding(.top, 14)
+        }.padding(16).background(RunTheme.panel, in: RoundedRectangle(cornerRadius: 16))
+    }
+    private func option(_ title: String, key: WritableKeyPath<PeriodShareContent, Bool>) -> some View {
+        Toggle(title, isOn: Binding(get: { content[keyPath: key] }, set: { value in
+            guard value || content.canDisable(content[keyPath: key]) else { return }
+            content[keyPath: key] = value
+        })).disabled(!content.canDisable(content[keyPath: key])).font(.subheadline).tint(RunTheme.accent)
+    }
+}
+
+
+private func periodShareDurationSeconds(_ values: [Double]) -> String {
+    let seconds = values.reduce(0, +)
+    guard seconds.isFinite, seconds >= 0, seconds < Double(Int.max) / 2 else { return "—" }
+    return "\(Int(seconds) / 3600)h \(Int(seconds) / 60 % 60)m"
+}
+
+func periodShareDuration(_ activities: [ArchiveActivity]) -> String {
+    guard !activities.isEmpty else { return "0h 0m" }
+    let values = activities.compactMap { MonthlyReport.seconds($0.duration) }
+    guard !values.isEmpty else { return "未记录" }
+    return periodShareDurationSeconds(values) + (values.count < activities.count ? " · 部分" : "")
 }

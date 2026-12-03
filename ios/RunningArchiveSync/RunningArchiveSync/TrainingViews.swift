@@ -64,22 +64,17 @@ struct ActivityJournalSection: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack {
-                Label("跑后手记", systemImage: "square.and.pencil").font(.headline)
+                Label("记录备注", systemImage: "square.and.pencil").font(.headline)
                 Spacer()
                 Button("编辑") { editing = true }
             }
             HStack(spacing: 12) {
                 if annotation.kind != .unspecified { Text(annotation.kind.rawValue).font(.subheadline.weight(.medium)) }
-                if annotation.hasRatings { Text(annotation.feedbackSummary).font(.subheadline).foregroundStyle(.secondary) }
             }
-            Text(annotation.note.isEmpty ? "备注为可选项。路线收藏、历史对比及 GPX 导出可在下方使用。" : annotation.note)
+            Text(annotation.note.isEmpty ? "可在这里保存本机备注、命名或收藏路线。" : annotation.note)
                 .font(.subheadline).foregroundStyle(annotation.note.isEmpty ? .secondary : .primary)
             if store.routeSummary(id: activity.routeId) != nil {
                 Divider()
-                NavigationLink { RouteComparisonView(activity: activity) } label: {
-                    Label("同路线历史对比", systemImage: "chart.xyaxis.line")
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
                 HStack {
                     Button {
                         var value = annotation; value.favoriteRoute.toggle()
@@ -132,36 +127,17 @@ struct AnnotationEditor: View {
         NavigationStack {
             Form {
                 if let error = journal.errorMessage { Section { Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.red) } }
-                RunFeedbackFields(value: $value)
+                Section("训练类型") { Picker("类型", selection: $value.kind) { ForEach(TrainingKind.allCases) { Text($0.rawValue).tag($0) } } }
                 Section {
                     TextEditor(text: $value.note).frame(minHeight: 130)
                         .onChange(of: value.note) { _, text in if text.count > 2000 { value.note = String(text.prefix(2000)) } }
-                } header: { Text("跑后备注") } footer: { Text("\(value.note.count)/2000 · " + (value.sharing == .ratingsAndNote ? "这条备注可用于云端 AI 建议" : "备注仅保存在本机")) }
-                Section {
-                    Picker("这条反馈的使用范围", selection: Binding(get: { value.sharing }, set: { value.feedbackSharing = $0 })) {
-                        ForEach(FeedbackSharing.allCases) { Text($0.title).tag($0) }
-                    }
-                    Text("选择 AI 可用后，近六周内这次跑步的相应反馈会随分析发送至你配置的模型服务，供复盘和后续计划参考。其他记录不受影响。")
-                        .font(.caption).foregroundStyle(.secondary)
-                } header: { Text("用于后续建议") } footer: {
-                    Text("更改范围在保存后生效。撤回后不再用于新请求；已经生成的计划和当时依据仍保留在本机。")
-                }
-                if value.hasFeedback {
-                    Section {
-                        Button("清除这次主观反馈", role: .destructive) {
-                            value.effort = nil; value.feeling = nil; value.fatigue = nil; value.note = ""; value.feedbackSharing = .localOnly
-                        }
-                    } footer: { Text("点击保存后清除评分和备注；路线设置及原始跑步不受影响。") }
-                }
+                } header: { Text("备注") } footer: { Text("\(value.note.count)/2000 · 仅保存在本机") }
                 Section("路线名称") {
                     TextField("例如：滨江晨跑环线", text: $value.routeName)
                         .onChange(of: value.routeName) { _, text in if text.count > 60 { value.routeName = String(text.prefix(60)) } }
                 }
-                Section {
-                    Toggle("不计入个人纪录", isOn: $value.excludeFromRecords)
-                } footer: { Text("用于排除误记录或异常 GPS；原始跑步记录仍保留。") }
             }
-            .navigationTitle("跑后感受与手记").navigationBarTitleDisplayMode(.inline)
+            .navigationTitle("编辑记录备注").navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) { Button("保存") { if journal.saveAnnotation(value, id: activity.id) { dismiss() } } }
@@ -206,6 +182,19 @@ struct RouteComparisonView: View {
                     if let status = store.routeScanStatus { Text(status).font(.caption).foregroundStyle(.secondary) }
                 }
                 if valid.count > 1 {
+                    NavigationLink {
+                        RouteComparisonPickerView(activity: activity, candidates: matches)
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "chart.xyaxis.line").foregroundStyle(RunTheme.accent)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("选择一次历史跑步对照").font(.headline)
+                                Text("按距离查看配速、心率和公里分段").font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right").font(.caption)
+                        }.journalCard()
+                    }.buttonStyle(.plain)
                     VStack(alignment: .leading, spacing: 16) {
                         HStack {
                             Text("配速变化").font(.headline)
@@ -426,7 +415,7 @@ struct PersonalRecordsView: View {
             .onDisappear { analysisTask?.cancel() }
     }
     private func analyze() {
-        let candidates = store.activities.filter { $0.distanceKm >= 5 && $0.date <= .now && !journal.annotation($0.id).excludeFromRecords }
+        let candidates = store.activities.filter { $0.distanceKm >= 5 && $0.date <= .now && journal.annotation($0.id).includedInRecords }
         resultMessage = nil
         analysisTask = Task { @MainActor in
             var completed = 0, failures = 0, empty = 0

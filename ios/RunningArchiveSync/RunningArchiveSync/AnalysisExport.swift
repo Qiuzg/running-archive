@@ -57,6 +57,7 @@ struct ExportWorkout {
     var readIssues: [String: String] = [:]
     var appleHeartRateZones: AnalysisAppleHeartRateZones? = nil
     var preferredAppleHeartRateZones: AnalysisAppleHeartRateZones? = nil
+    var distanceSamples: [ExportRawSample] = []
 }
 
 struct AnalysisExportOptions {

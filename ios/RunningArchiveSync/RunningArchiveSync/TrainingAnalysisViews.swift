@@ -30,7 +30,7 @@ struct TrainingAnalysisEntry: View {
                 Image(systemName: "chart.xyaxis.line").font(.title2).foregroundStyle(RunTheme.route)
                 VStack(alignment: .leading, spacing: 4) {
                     Text("训练分析").font(.headline).foregroundStyle(.primary)
-                    Text("近期状态、跑步表现与下次训练").font(.caption).foregroundStyle(.secondary)
+                    Text("训练安排 · 周趋势 · 负荷变化").font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
                 Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
@@ -39,208 +39,31 @@ struct TrainingAnalysisEntry: View {
     }
 }
 
-struct TrainingAnalysisHome: View {
-    @EnvironmentObject private var archive: ArchiveStore
-    @EnvironmentObject private var analytics: TrainingAnalysisStore
-    @EnvironmentObject private var training: AITrainingStore
-    @EnvironmentObject private var journal: TrainingJournal
-    @State private var weekMetric = "跑量"
-    @State private var selectedWeek: Date?
-    private var dashboard: TrainingDashboard {
-        TrainingDashboard(summaries: analytics.summaries, records: values, timeline: analytics.loadTimeline(now: .now), now: .now, calendar: analytics.calendar)
-    }
-    private var values: [RunTrainingAnalysis] { analytics.validRecords }
-    private var loadInsight: AnalysisInsight {
-        let days = analytics.loadTimeline(now: .now)
-        return AnalysisInsights.load(days.last, hasMeasurements: values.contains { $0.load.usable })
-    }
-    private var best: AnalysisPerformance? {
-        values.compactMap(\.performance).filter { $0.date >= Date.now.addingTimeInterval(-90 * 86400) }.max { $0.index < $1.index }
-    }
+struct TrainingAnalysisDetailsView: View {
     var body: some View {
-        let data = dashboard
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                weeklyCard(data)
-                if analytics.isWorking || analytics.isPreparing || analytics.isPaused {
-                    HStack {
-                        if !analytics.isPaused { ProgressView().controlSize(.small) }
-                        Text(analytics.isPaused ? "已暂停历史整理，已有分析仍可查看" : (analytics.isPreparing ? "正在检查需要更新的数据…" : analytics.progress)).font(.caption)
-                        Spacer()
-                        if analytics.isPaused {
-                            Button("继续") { analytics.resume(archive: archive) }.font(.caption)
-                        } else {
-                            Button("暂停") { analytics.stop() }.font(.caption)
-                        }
-                    }.nativeCard()
+        List {
+            Section("训练趋势") {
+                ForEach([TrainingAnalysisSection.load, .structure, .aerobic], id: \.self) { section in
+                    metric(section)
                 }
-                loadCard(data)
-                latestRunCard(data)
-                TrainingFeedbackHistoryCard()
-                adviceCard
-                aerobicCard(data)
-                VStack(alignment: .leading, spacing: 12) {
-                    Label("跑步表现", systemImage: "figure.run").font(.subheadline).foregroundStyle(.secondary)
-                    if let best {
-                        Text(String(format: "%.2f公里 · ", best.distanceKm) + analysisTime(best.elapsedSeconds)).font(.title3.bold())
-                        Text(best.date.formatted(.dateTime.month().day()) + "完成的近期较好表现。轻松跑成绩较慢，不会据此判定能力下降。")
-                            .font(.subheadline)
-                    } else {
-                        Text("先看你真正完成过的成绩").font(.title3.bold())
-                        Text("5公里、10公里、半马和全马纪录，比一个没有个人参照的分数更直观。")
-                            .font(.subheadline)
-                    }
-                    NavigationLink("查看个人纪录与表现") { TrainingAnalysisModule(section: .performance) }.font(.subheadline)
-                }.nativeCard()
-                DisclosureGroup("辅助数据") {
-                    VStack(alignment: .leading, spacing: 12) {
-                        NavigationLink("睡眠与心率记录") { TrainingAnalysisModule(section: .recovery) }
-                        Text("作为训练建议的背景；跑姿和功率可在单次记录中展开查看。")
-                            .font(.caption).foregroundStyle(.secondary)
-                        if let error = analytics.errorMessage { Text(error).font(.caption).foregroundStyle(.secondary) }
-                    }.font(.subheadline).padding(.top, 12)
-                }.nativeCard()
-            }.padding(16)
+            }
+            Section("其他指标") {
+                NavigationLink { ReferenceMetricTrendsView() } label: {
+                    Label("体能参考与长期趋势", systemImage: "heart.text.clipboard")
+                }
+                ForEach([TrainingAnalysisSection.performance, .recovery, .form], id: \.self) { section in
+                    metric(section)
+                }
+            }
+        }.navigationTitle("详细指标").navigationBarTitleDisplayMode(.inline)
+    }
+    private func metric(_ section: TrainingAnalysisSection) -> some View {
+        NavigationLink { TrainingAnalysisModule(section: section) } label: {
+            VStack(alignment: .leading, spacing: 5) {
+                Text(section.rawValue)
+                Text(section.detail).font(.caption).foregroundStyle(.secondary)
+            }.padding(.vertical, 4)
         }
-        .background(RunTheme.page).navigationTitle("训练分析").navigationBarTitleDisplayMode(.large)
-        .toolbar { ToolbarItem(placement: .topBarTrailing) {
-            NavigationLink { TrainingAnalysisSettingsView() } label: { Image(systemName: "slider.horizontal.3") }.accessibilityLabel("分析设置")
-        } }
-        .task { await analytics.prepareHeartRateProfile(archive: archive, authorize: true); analytics.start(archive: archive, recoveryAccess: true) }
-        .refreshable { await analytics.refresh(archive: archive) }
-    }
-    private func weeklyCard(_ data: TrainingDashboard) -> some View {
-        return VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Label("本周训练", systemImage: "calendar").font(.headline)
-                Spacer()
-                Text("周一至今").font(.caption).foregroundStyle(.secondary)
-            }
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 24) { weekNumbers(data) }
-                VStack(alignment: .leading, spacing: 12) { weekNumbers(data) }
-            }
-            Picker("周趋势指标", selection: $weekMetric) { Text("跑量").tag("跑量"); Text("心率负荷").tag("负荷") }.pickerStyle(.segmented)
-            Chart(data.weeks) { week in
-                BarMark(x: .value("周", week.start, unit: .weekOfYear), y: .value(weekMetric == "跑量" ? "公里" : "已知负荷", weekMetric == "跑量" ? week.kilometers : week.knownLoad))
-                    .foregroundStyle(week.start == data.current.start ? RunTheme.accent : RunTheme.route)
-                    .opacity(weekMetric == "负荷" && !week.complete ? 0.4 : 1)
-            }.frame(height: 110).chartYAxisLabel(weekMetric == "跑量" ? "km" : "AU")
-                .chartXSelection(value: $selectedWeek)
-                .accessibilityLabel("近8周" + (weekMetric == "跑量" ? "跑量" : "已知心率负荷") + "趋势")
-            if let selectedWeek, let week = data.weeks.first(where: { selectedWeek >= $0.start && selectedWeek < analytics.calendar.date(byAdding: .day, value: 7, to: $0.start)! }) {
-                Text(week.start.formatted(.dateTime.month().day()) + String(format: " 起 · %.1f km · %d次 · %.0f AU", week.kilometers, week.count, week.knownLoad) + (week.complete ? "" : "（仅已知负荷）"))
-                    .font(.caption).monospacedDigit()
-            }
-            Text(weekMetric == "跑量" ? String(format: "上周完整周 %.1f km · %d 次；本周尚未结束。", data.previous.kilometers, data.previous.count) : "按跑步开始日归周。浅色柱表示有缺失，仅展示已知负荷；空柱不一定代表休息。")
-                .font(.caption).foregroundStyle(.secondary)
-            NavigationLink("查看训练分布与历史") { TrainingAnalysisModule(section: .structure) }.font(.subheadline)
-        }.nativeCard()
-    }
-    @ViewBuilder private func weekNumbers(_ data: TrainingDashboard) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(String(format: "%.1f", data.current.kilometers) + " km").font(.title.bold()).monospacedDigit()
-            Text("已完成 \(data.current.count) 次跑步").font(.caption).foregroundStyle(.secondary)
-        }
-        VStack(alignment: .leading, spacing: 3) {
-            Text(data.current.measured == 0 && data.current.count > 0 ? "—" : String(format: "%.0f AU", data.current.knownLoad)).font(.title2.bold()).monospacedDigit()
-            Text(data.current.complete ? "本周心率负荷" : "已知负荷 · \(data.current.measured)/\(data.current.count) 次完整").font(.caption).foregroundStyle(.secondary)
-        }
-    }
-    private func loadCard(_ data: TrainingDashboard) -> some View {
-        let insight = loadInsight
-        return VStack(alignment: .leading, spacing: 12) {
-            Label("近期训练状态", systemImage: "waveform.path.ecg").font(.headline)
-            Text(insight.headline).font(.title3.bold())
-            if let ratio = data.loadRatio {
-                Text(String(format: "%.2f ×", ratio)).font(.system(.largeTitle, design: .rounded).bold()).monospacedDigit()
-                Text("短期负荷 / 长期负荷 · 1.00 表示两者相等").font(.caption).foregroundStyle(.secondary)
-            }
-            if let day = data.loadDay, data.measuredCount > 0 {
-                HStack(spacing: 24) {
-                    analysisNumber("短期 · 7日", day.shortLoad, unit: "AU/日")
-                    analysisNumber("长期 · 42日", day.longLoad, unit: "AU/日")
-                }
-                Text("指数加权日均" + (data.loadRatio == nil ? " · 仅已知数据，参照尚未完整" : ""))
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-            Text("近28天心率负荷覆盖 \(data.measuredCount)/\(data.recentCount) 次跑步").font(.caption).foregroundStyle(.secondary)
-            if data.loadRatio == nil { Text(insight.detail).font(.subheadline) }
-            NavigationLink("查看曲线与每次训练负荷") { TrainingAnalysisModule(section: .load) }.font(.subheadline)
-            DisclosureGroup("怎样理解这些数值") {
-                Text(insight.note + " 本 App 使用 Edwards 心率负荷，只统计跑步，AU是相对单位。短长期比值不能单独代表恢复程度或受伤风险，也不能与高驰分数直接比较。")
-                    .font(.caption).foregroundStyle(.secondary).padding(.top, 8)
-            }.font(.caption)
-        }.nativeCard()
-    }
-    @ViewBuilder private func latestRunCard(_ data: TrainingDashboard) -> some View {
-        if let latest = data.latest {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack {
-                    Label("最近一次跑步", systemImage: "figure.run").font(.headline)
-                    Spacer()
-                    Text(latest.date.formatted(.dateTime.month().day())).font(.caption).foregroundStyle(.secondary)
-                }
-                Text(String(format: "%.2f km · ", latest.kilometers) + analysisTime(latest.seconds)).font(.title3.bold())
-                if let run = data.latestAnalysis {
-                    let insight = AnalysisInsights.session(run, history: values)
-                    if run.load.usable, let load = run.load.value { Text(String(format: "心率负荷 %.0f AU", load)).font(.subheadline.bold()) }
-                    Text(insight.headline).font(.subheadline)
-                    Text(insight.detail).font(.caption).foregroundStyle(.secondary)
-                } else { Text("过程数据待整理；完成后显示这次跑步对训练负荷的影响。").font(.caption).foregroundStyle(.secondary) }
-                if let activity = archive.activities.first(where: { $0.id == latest.id }) {
-                    NavigationLink("查看这次跑步与分段") { ActivityDetailView(activity: activity) }.font(.subheadline)
-                }
-            }.nativeCard()
-        }
-    }
-    private func aerobicCard(_ data: TrainingDashboard) -> some View {
-        let trend = data.aerobic
-        return VStack(alignment: .leading, spacing: 12) {
-            Label("有没有进步", systemImage: "chart.line.uptrend.xyaxis").font(.headline)
-            if let change = trend.percent {
-                Text(String(format: "%+.1f%%", change)).font(.title.bold()).monospacedDigit()
-                Text("稳定跑速度/心率比 · 最近28天对比此前28天").font(.subheadline)
-                Text("近期 \(trend.recentCount) 次 / 此前 \(trend.baselineCount) 次符合条件的跑步；正值表示单位心率对应的速度更高，仍会受天气等条件影响。")
-                    .font(.caption).foregroundStyle(.secondary)
-            } else {
-                Text("等待更多条件相近的跑步").font(.title3.bold())
-                Text(trend.reason ?? "需要两组各至少3次符合条件的稳定跑，避免把轻松跑或间歇跑的差异当成能力变化。")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-            NavigationLink("查看入选记录与比较条件") { TrainingAnalysisModule(section: .aerobic) }.font(.subheadline)
-        }.nativeCard()
-    }
-    private var adviceCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Label("接下来怎么练", systemImage: "sparkles").font(.subheadline).foregroundStyle(.secondary)
-            if let revision = training.current {
-                let newerRun = archive.activities.contains { $0.date > revision.createdAt }
-                let feedbackChanged = TrainingFeedback.stale(snapshot: revision.feedbackContext, activities: archive.activities, journal: journal.data, now: .now, calendar: AIDate.localCalendar)
-                let ended = (revision.plan.sessions.map(\.date).max() ?? "") < AIDate.key(.now, calendar: .current)
-                let profileChanged = revision.profileContext.map { $0 != training.state.profile } ?? false
-                if profileChanged { Label("训练目标或时间已变化，阶段待更新", systemImage: "arrow.clockwise").font(.subheadline) }
-                if feedbackChanged { Label("跑后反馈已变化，建议待更新", systemImage: "arrow.clockwise").font(.subheadline) }
-                Text(newerRun ? "有新跑步，建议待更新" : (ended ? "上次计划已结束" : revision.plan.stage)).font(.title3.bold())
-                Text(newerRun ? "上次分析之后新增了跑步记录，查看并更新建议后再安排下一次训练。" : (ended ? "结合最近记录更新后续安排，旧计划仍保留在历史中。" : revision.plan.summary))
-                    .font(.subheadline).lineLimit(4)
-                if !newerRun && !ended && !feedbackChanged && !profileChanged, let next = revision.plan.sessions.sorted(by: { $0.date < $1.date }).first(where: { session in
-                    session.date >= AIDate.key(.now, calendar: .current) && !training.state.isCompleted(session)
-                }) {
-                    Divider()
-                    Text(next.date + " · " + next.kind.title).font(.headline)
-                    if next.kind != .rest { Text(String(format: "%.0f 分钟 · ", next.duration_minutes) + next.intensity).font(.subheadline) }
-                    Text(next.purpose).font(.caption).foregroundStyle(.secondary)
-                }
-                Text("AI建议 · " + revision.createdAt.formatted(.dateTime.month().day().hour().minute()))
-                    .font(.caption).foregroundStyle(.secondary)
-            } else {
-                Text("让近期训练直接变成下一步安排").font(.title3.bold())
-                Text("结合最近几次跑步、个人纪录、睡眠和你的目标，解释训练重点并安排下一次训练。")
-                    .font(.subheadline)
-            }
-            NavigationLink("查看阶段训练与七天执行") { AITrainingView() }.font(.subheadline)
-        }.nativeCard()
     }
 }
 
@@ -287,7 +110,7 @@ struct TrainingAnalysisModule: View {
             analytics.start(archive: archive, recoveryAccess: section == .recovery)
             if let month {
                 // Older monthly summaries stay immediate; only that month's raw records are requested here.
-                for activity in archive.activities.filter({ $0.date >= month && $0.date < end }) {
+                for activity in archive.analysisActivities.filter({ $0.date >= month && $0.date < end }) {
                     if Task.isCancelled { break }
                     _ = try? await analytics.analyze(activity: activity, archive: archive)
                 }
@@ -299,21 +122,13 @@ struct TrainingAnalysisModule: View {
     private var coverageCard: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("数据覆盖").font(.subheadline.weight(.semibold))
-            Text("当前范围 \(runs.count) 次跑步，\(records.count) 次已整理过程数据。缺失不计为零，图表保留不可比较条件。")
-            if analytics.isWorking || analytics.isPreparing {
-                HStack {
-                    ProgressView().controlSize(.small)
-                    Text(analytics.isPreparing ? "正在检查更新…" : analytics.progress)
-                    Button("暂停") { analytics.stop() }
-                }
-            } else if analytics.isPaused {
-                Text("已暂停历史整理")
-                Button("继续整理") { analytics.resume(archive: archive) }
+            Text("\(runs.count) 次跑步 · \(records.count) 次已整理过程数据")
+            if analytics.isWorking || analytics.isPreparing || analytics.isPaused || analytics.errorMessage != nil {
+                TrainingAnalysisUpdateStatus()
             } else {
-                Text(analytics.progress)
-                Button("重新读取与计算") { Task { await analytics.refresh(archive: archive) } }
+                if !analytics.progress.isEmpty { Text(analytics.progress) }
+                Button("更新分析") { Task { await analytics.refresh(archive: archive) } }
             }
-            if let error = analytics.errorMessage { Text(error) }
         }.font(.caption).foregroundStyle(.secondary).nativeCard()
     }
     @ViewBuilder private var loadBody: some View {
@@ -679,106 +494,6 @@ struct TrainingAnalysisModule: View {
     }
 }
 
-struct RunTrainingAnalysisView: View {
-    @EnvironmentObject private var archive: ArchiveStore
-    @EnvironmentObject private var analytics: TrainingAnalysisStore
-    let activity: ArchiveActivity
-    @State private var loading = false
-    @State private var error: String?
-    private var record: RunTrainingAnalysis? { analytics.record(id: activity.id) }
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                Text(activity.date.formatted(.dateTime.year().month().day()) + String(format: " · %.2f km", activity.distanceKm)).font(.subheadline).foregroundStyle(.secondary)
-                RunFeedbackCard(activity: activity)
-                if loading { HStack { ProgressView(); Text("整理原始过程数据…") }.font(.subheadline).nativeCard() }
-                if let record {
-                    VStack(alignment: .leading, spacing: 12) {
-                        let insight = AnalysisInsights.session(record, history: analytics.validRecords)
-                        Text(insight.headline).font(.title3.bold())
-                        Text(insight.detail).font(.subheadline)
-                        Text(insight.note).font(.caption).foregroundStyle(.secondary)
-                        if record.efficiency.usable {
-                            Divider()
-                            Text(AnalysisReading.metric(record.efficiency)).font(.subheadline)
-                            if record.drift.usable { Text(AnalysisReading.metric(record.drift)).font(.caption).foregroundStyle(.secondary) }
-                        }
-                        DisclosureGroup("查看本次测量值") {
-                            VStack(spacing: 12) {
-                                AnalysisMetricRow(title: "训练负荷", value: record.load)
-                                if record.efficiency.usable { AnalysisMetricRow(title: "效率", value: record.efficiency) }
-                                if record.drift.usable { AnalysisMetricRow(title: "片段前后变化", value: record.drift) }
-                            }.padding(.top, 12)
-                        }.font(.subheadline)
-                    }.nativeCard()
-                    if let zones = record.appleHeartRateZones {
-                        DisclosureGroup("心率分布") {
-                            AppleHeartRateZonesContent(zones: zones).padding(.top, 12)
-                        }.font(.subheadline).nativeCard()
-                    }
-                    VStack(alignment: .leading, spacing: 12) {
-                        Text("过程与分段").font(.headline)
-                        if !record.recordedIntervals.isEmpty {
-                            DisclosureGroup("设备记录的阶段与事件") {
-                                ForEach(Array(record.recordedIntervals.enumerated()), id: \.offset) { _, interval in
-                                    Text("\(interval.label ?? interval.eventType ?? interval.kind) · \(analysisTime(interval.startElapsedSeconds))–\(analysisTime(interval.endElapsedSeconds))").font(.caption).foregroundStyle(.secondary)
-                                }
-                            }.font(.subheadline)
-                        }
-                        if !record.splits.isEmpty {
-                            ForEach(record.splits) { split in
-                                HStack {
-                                    Text(split.kilometers >= 0.999 ? "第\(split.index)公里" : String(format: "末段 %.2f km", split.kilometers)).frame(width: 90, alignment: .leading)
-                                    Spacer()
-                                    VStack(alignment: .trailing, spacing: 3) {
-                                        Text(analysisPace((split.activeSeconds ?? split.elapsedSeconds) / split.kilometers))
-                                        Text(split.activeSeconds == nil ? "经过配速 · 可能含暂停" : "运动配速").font(.caption2).foregroundStyle(.secondary)
-                                    }
-                                    Text(split.heartRate.map { String(format: "%.0f bpm", $0) } ?? "—").frame(width: 72, alignment: .trailing)
-                                }.font(.subheadline).padding(.vertical, 4)
-                            }
-                        } else { Text("无可用GPS分段；不影响其他已测指标。").font(.caption).foregroundStyle(.secondary) }
-                    }.nativeCard()
-                    if !record.form.isEmpty {
-                        DisclosureGroup("跑姿与功率明细") {
-                            VStack(alignment: .leading, spacing: 12) {
-                                ForEach(record.form) { form in AnalysisMetricRow(title: analysisMetricName(form.metric), value: form.value, metric: form.metric) }
-                            }.padding(.top, 12)
-                        }.nativeCard()
-                    }
-                    DisclosureGroup("覆盖、来源与计算依据") {
-                        VStack(alignment: .leading, spacing: 12) {
-                            Text("过程识别：" + record.structure)
-                            if let start = record.stableStart, let end = record.stableEnd {
-                                Text("候选片段 \(analysisTime(start))–\(analysisTime(end))")
-                            }
-                            ForEach(record.notes, id: \.self) { Text($0) }
-                            ForEach(record.sources.keys.sorted(), id: \.self) { key in
-                                if !(record.sources[key] ?? "").isEmpty { Text("\(analysisMetricName(key))：\(record.sources[key]!)") }
-                            }
-                            Text("计算于 \(record.calculatedAt.formatted(date: .abbreviated, time: .shortened)) · \(record.version)")
-                            NavigationLink("查看公式与来源") { TrainingAnalysisMethodsView() }
-                        }.font(.caption).foregroundStyle(.secondary).padding(.top, 12)
-                    }.nativeCard()
-                }
-                if let error { Text(error).font(.caption).foregroundStyle(.secondary); Button("重试") { Task { await load(force: true) } } }
-            }.padding(16)
-        }
-        .background(RunTheme.page).navigationTitle("本次训练分析").navigationBarTitleDisplayMode(.inline)
-        .task(id: analytics.calibration.key) { await load() }
-        .refreshable { await load(force: true) }
-    }
-    private func load(force: Bool = false) async {
-        // Existing results stay visible during a quiet freshness check.
-        loading = force || record == nil; error = nil
-        defer { loading = false; analytics.flush() }
-        analytics.updateSummaries(archive.activities)
-        await analytics.prepareHeartRateProfile(archive: archive, authorize: true)
-        do { _ = try await analytics.analyze(activity: activity, archive: archive, force: force) }
-        catch is CancellationError {} catch { self.error = "部分原始采样暂时无法读取，请重试。" }
-    }
-}
-
 struct TrainingAnalysisSettingsView: View {
     @EnvironmentObject private var analytics: TrainingAnalysisStore
     @EnvironmentObject private var archive: ArchiveStore
@@ -789,9 +504,17 @@ struct TrainingAnalysisSettingsView: View {
     @State private var error: String?
     @State private var saved = false
     @State private var isSaving = false
+    @AppStorage("trainingOverview.showWeek") private var showWeek = true
+    @AppStorage("trainingOverview.showLoad") private var showLoad = true
     @FocusState private var editing: Bool
     var body: some View {
         Form {
+            Section("首页显示") {
+                Toggle("本周训练", isOn: $showWeek)
+                Toggle("近期负荷", isOn: $showLoad)
+                Text("今天的安排始终显示；隐藏的指标仍可从详细指标进入。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             Section { NavigationLink("计算依据与数据规则") { TrainingAnalysisMethodsView() } }
             Section("自动读取与估算") {
                 let reference = analytics.calibration.reference(at: .now)
@@ -906,57 +629,12 @@ struct TrainingAnalysisMethodsView: View {
     }
 }
 
-struct AppleHeartRateZonesContent: View {
-    let zones: AnalysisAppleHeartRateZones
-    var compact = false
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("看这次跑步的心率主要落在哪些区间，帮助了解强度分布。")
-                .font(.caption).foregroundStyle(.secondary)
-            Text(AnalysisReading.appleZones(zones)).font(.subheadline)
-            Text(sourceLabel + " · " + (zones.scope == "recorded_workout" ? "运动原始记录" : (zones.scope == "current_preference_reclassified" ? "当前区间重新分类" : "当前区间设置")))
-                .font(.caption).foregroundStyle(.secondary)
-            if compact {
-                DisclosureGroup("查看各区间时长") { zoneRows.padding(.top, 8) }.font(.caption)
-            } else { zoneRows }
-            Text(zones.scope == "current_preference_reclassified" ? "按当前设置重新分类，不代表当时的历史区间。" : "区间由Apple或运动应用提供，不把区间序号当作负荷权重。")
-                .font(.caption).foregroundStyle(.secondary)
-            DisclosureGroup("区间依据与数据覆盖") {
-                if let coverage = zones.coverage { Text("区间时长覆盖 \(Int(min(1, max(0, coverage)) * 100))% · 未覆盖部分不补齐").font(.caption2).foregroundStyle(.secondary) }
-                if let reason = zones.reason { Text(reason).font(.caption2).foregroundStyle(.secondary) }
-            }.font(.caption).foregroundStyle(.secondary)
-        }
-    }
-    private var zoneRows: some View {
-        VStack(spacing: 10) {
-            ForEach(Array(zones.zones.enumerated()), id: \.element.id) { order, zone in
-                HStack(spacing: 12) {
-                    Text("区间 \(order + 1)").font(.caption.weight(.medium)).frame(width: 48, alignment: .leading)
-                    Text(bounds(zone)).font(.caption).foregroundStyle(.secondary)
-                    Spacer(minLength: 4)
-                    if let seconds = zone.seconds { Text(String(format: "%.1f 分钟", seconds / 60)).font(.subheadline).monospacedDigit() }
-                }
-            }
-        }
-    }
-    private var sourceLabel: String {
-        switch zones.source { case "system": "Apple自动设置"; case "user": "Apple中手动设置"; case "app": "运动应用设置"; default: "Apple区间 · 来源未知" }
-    }
-    private func bounds(_ zone: AnalysisAppleHeartRateZone) -> String {
-        func number(_ value: Double) -> String { value.formatted(.number.precision(.fractionLength(0...2))) }
-        let reclassified = zones.scope == "current_preference_reclassified"
-        if let lower = zone.lowerBPM, let upper = zone.upperBPM { return number(lower) + (reclassified ? "–<" : "–") + number(upper) + " bpm" }
-        if let upper = zone.upperBPM { return reclassified ? "<" + number(upper) + " bpm" : number(upper) + " bpm以下" }
-        if let lower = zone.lowerBPM { return reclassified ? "≥" + number(lower) + " bpm" : number(lower) + " bpm以上" }
-        return "全部心率"
-    }
-}
-
 struct AnalysisMetricRow: View {
     let title: String
     let value: AnalysisValue
     var metric: String? = nil
     var showMeaning = false
+    var compact = false
     private var guide: AnalysisMetricGuide { AnalysisReading.guide(metric ?? value.method) }
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -966,20 +644,37 @@ struct AnalysisMetricRow: View {
                 Text(value.value.map { analysisFormatted($0, unit: value.unit) } ?? "暂无结果")
                     .font(.subheadline.weight(.semibold)).monospacedDigit()
             }
-            if showMeaning { Text(guide.meaning).font(.caption).foregroundStyle(.secondary) }
-            Text(AnalysisReading.metric(value)).font(.caption).foregroundStyle(.secondary)
-            if value.value == nil || !value.complete, let reason = value.reason {
-                Text(reason).font(.caption).foregroundStyle(.secondary)
+            if compact {
+                if !compactStatus.isEmpty {
+                    Text(compactStatus).font(.caption).foregroundStyle(.secondary)
+                }
+            } else {
+                if showMeaning { Text(guide.meaning).font(.caption).foregroundStyle(.secondary) }
+                Text(AnalysisReading.metric(value)).font(.caption).foregroundStyle(.secondary)
+                if value.value == nil || !value.complete, let reason = value.reason {
+                    Text(reason).font(.caption).foregroundStyle(.secondary)
+                }
+                if showMeaning { Text(guide.caution).font(.caption).foregroundStyle(.secondary) }
+                DisclosureGroup("数据说明") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        if !showMeaning { Text(guide.meaning); Text(guide.caution) }
+                        Text("有效数据覆盖 \(Int(min(1, max(0, value.coverage)) * 100))%" + (value.estimated == true ? " · 使用估算依据" : ""))
+                        if value.complete, let reason = value.reason { Text(reason) }
+                    }.font(.caption).foregroundStyle(.secondary).padding(.top, 8)
+                }.font(.caption)
             }
-            if showMeaning { Text(guide.caution).font(.caption).foregroundStyle(.secondary) }
-            DisclosureGroup("数据说明") {
-                VStack(alignment: .leading, spacing: 8) {
-                    if !showMeaning { Text(guide.meaning); Text(guide.caution) }
-                    Text("有效数据覆盖 \(Int(min(1, max(0, value.coverage)) * 100))%" + (value.estimated == true ? " · 使用估算依据" : ""))
-                    if value.complete, let reason = value.reason { Text(reason) }
-                }.font(.caption).foregroundStyle(.secondary).padding(.top, 8)
-            }.font(.caption)
         }
+    }
+
+    private var compactStatus: String {
+        guard value.value != nil else { return "数据不足，暂时无法分析" }
+        var parts: [String] = []
+        if value.estimated == true { parts.append("估算值") }
+        if !value.complete { parts.append("记录不完整，仅供参考") }
+        if value.coverage.isFinite, value.coverage >= 0, value.coverage < 1 {
+            parts.append("记录覆盖 \(Int(value.coverage * 100))%")
+        }
+        return parts.joined(separator: " · ")
     }
 }
 private struct AnalysisTrendRow: View {

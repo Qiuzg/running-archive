@@ -61,13 +61,44 @@ actor HealthArchiveCache {
     }
 
     func metrics(id: String, newerThan cutoff: Date?) throws -> WorkoutMetricPresentation? {
-        guard let record = try stateRecord(key: "metrics-v1:" + id),
-              cutoff == nil || record.cachedAt >= cutoff! else { return nil }
-        return try decoder.decode(WorkoutMetricPresentation.self, from: record.data)
+        try metricsEntry(id: id, newerThan: cutoff)?.metrics
     }
 
-    func save(metrics: WorkoutMetricPresentation, id: String) throws {
+    func metricsEntry(id: String, newerThan cutoff: Date?) throws -> (metrics: WorkoutMetricPresentation, cachedAt: Date)? {
+        guard let record = try stateRecord(key: "metrics-v1:" + id),
+              cutoff == nil || record.cachedAt >= cutoff!,
+              try acceptsPresentation(id: id, readStartedAt: record.cachedAt) else { return nil }
+        return (try decoder.decode(WorkoutMetricPresentation.self, from: record.data), record.cachedAt)
+    }
+
+    func save(metrics: WorkoutMetricPresentation, id: String, readStartedAt: Date = .now) throws {
+        guard try acceptsPresentation(id: id, readStartedAt: readStartedAt) else { return }
         try saveState(key: "metrics-v1:" + id, data: encoder.encode(metrics))
+    }
+
+    func invalidatePresentation(id: String, at date: Date) throws {
+        let key = "presentation-invalidated:" + id
+        if let existing = try stateRecord(key: key), existing.cachedAt >= date { return }
+        if let existing = try stateRecord(key: key) { existing.cachedAt = date }
+        else { modelContext.insert(CachedArchiveState(key: key, data: Data(), cachedAt: date)) }
+        try context.save()
+    }
+
+    private func acceptsPresentation(id: String, readStartedAt: Date) throws -> Bool {
+        try stateRecord(key: "presentation-invalidated:" + id).map { readStartedAt >= $0.cachedAt } ?? true
+    }
+
+    func savePresentation(payload: WorkoutPayload, metrics: WorkoutMetricPresentation, readStartedAt: Date) throws {
+        guard try acceptsPresentation(id: payload.id, readStartedAt: readStartedAt) else { return }
+        let payloadData = try encoder.encode(payload), metricsData = try encoder.encode(metrics)
+        if let record = try workoutRecord(id: payload.id) {
+            record.payloadData = payloadData; record.cachedAt = .now
+        } else { context.insert(CachedHealthWorkout(workoutID: payload.id, payloadData: payloadData)) }
+        let key = "metrics-v1:" + payload.id
+        if let record = try stateRecord(key: key) {
+            record.data = metricsData; record.cachedAt = .now
+        } else { context.insert(CachedArchiveState(key: key, data: metricsData)) }
+        try context.save()
     }
 
     private func stateRecord(key: String) throws -> CachedArchiveState? {
@@ -86,12 +117,18 @@ actor HealthArchiveCache {
     }
 
     func workoutPayload(id: String, newerThan cutoff: Date? = nil) throws -> WorkoutPayload? {
-        guard let record = try workoutRecord(id: id) else { return nil }
-        if let cutoff, record.cachedAt < cutoff { return nil }
-        return try decoder.decode(WorkoutPayload.self, from: record.payloadData)
+        try workoutPayloadEntry(id: id, newerThan: cutoff)?.payload
     }
 
-    func save(payload: WorkoutPayload) throws {
+    func workoutPayloadEntry(id: String, newerThan cutoff: Date? = nil) throws -> (payload: WorkoutPayload, cachedAt: Date)? {
+        guard let record = try workoutRecord(id: id) else { return nil }
+        if let cutoff, record.cachedAt < cutoff { return nil }
+        guard try acceptsPresentation(id: id, readStartedAt: record.cachedAt) else { return nil }
+        return (try decoder.decode(WorkoutPayload.self, from: record.payloadData), record.cachedAt)
+    }
+
+    func save(payload: WorkoutPayload, readStartedAt: Date = .now) throws {
+        guard try acceptsPresentation(id: payload.id, readStartedAt: readStartedAt) else { return }
         let data = try encoder.encode(payload)
         if let record = try workoutRecord(id: payload.id) {
             record.payloadData = data

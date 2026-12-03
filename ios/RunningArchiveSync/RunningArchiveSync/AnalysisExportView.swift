@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct AnalysisExportView: View {
+    var activityID: String? = nil
     @EnvironmentObject private var store: ArchiveStore
     @EnvironmentObject private var journal: TrainingJournal
     @EnvironmentObject private var analytics: TrainingAnalysisStore
@@ -24,6 +25,9 @@ struct AnalysisExportView: View {
     }
     private var options: AnalysisExportOptions {
         let calendar = Calendar.current
+        if let activityID, let activity = store.activities.first(where: { $0.id == activityID }) {
+            return AnalysisExportOptions(start: calendar.startOfDay(for: activity.date), endExclusive: calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: activity.date))!, full: full, includePlanning: includePlanning, timeZone: .current, calibration: analytics.calibration, preferredAppleHeartRateZones: analytics.heartRateProfile?.preferredZones)
+        }
         let lower: Date
         let upper: Date
         switch range {
@@ -34,7 +38,12 @@ struct AnalysisExportView: View {
         }
         return AnalysisExportOptions(start: lower, endExclusive: calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: upper))!, full: full, includePlanning: includePlanning, timeZone: .current, calibration: analytics.calibration, preferredAppleHeartRateZones: analytics.heartRateProfile?.preferredZones)
     }
-    private var selected: [ArchiveActivity] { store.activities.filter { options.includes($0.date) }.sorted { $0.date < $1.date } }
+    private var selected: [ArchiveActivity] {
+        store.activities.filter { activity in
+            if let activityID { return activity.id == activityID }
+            return options.includes(activity.date)
+        }.sorted { $0.date < $1.date }
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -48,8 +57,12 @@ struct AnalysisExportView: View {
                     }.padding(.vertical, 8)
                 }
                 Section("选择记录") {
-                    Picker("时间范围", selection: $range) { ForEach(ExportRange.allCases) { Text($0.rawValue).tag($0) } }
-                    if range == .custom {
+                    if activityID == nil {
+                        Picker("时间范围", selection: $range) { ForEach(ExportRange.allCases) { Text($0.rawValue).tag($0) } }
+                    } else if let activity = selected.first {
+                        Text(activity.date.formatted(date: .abbreviated, time: .shortened) + String(format: " · %.2f km", activity.distanceKm))
+                    }
+                    if activityID == nil && range == .custom {
                         DatePicker("开始日期", selection: $start, in: ...Date.now, displayedComponents: .date)
                         DatePicker("结束日期", selection: $end, in: ...Date.now, displayedComponents: .date)
                     }

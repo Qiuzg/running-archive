@@ -22,9 +22,39 @@ enum LocalArchiveError: LocalizedError {
 
 @MainActor
 final class ArchiveStore: ObservableObject {
-    @Published var summary: ArchiveSummary?
+    @Published var summary: ArchiveSummary? { didSet { refreshParticipation() } }
     @Published var routes: [ArchiveRouteSummary] = []
-    @Published var activities: [ArchiveActivity] = []
+    @Published var activities: [ArchiveActivity] = [] { didSet { refreshParticipation() } }
+    @Published private(set) var statisticsActivities: [ArchiveActivity] = []
+    @Published private(set) var analysisActivities: [ArchiveActivity] = []
+    @Published private(set) var statisticsSummary: ArchiveSummary?
+    private var statisticsExcluded: Set<String> = []
+    private var analysisExcluded: Set<String> = []
+    private var recordsExcluded: Set<String> = []
+
+    func setParticipation(statisticsExcluded: Set<String>, analysisExcluded: Set<String>, recordsExcluded: Set<String>) {
+        guard self.statisticsExcluded != statisticsExcluded || self.analysisExcluded != analysisExcluded || self.recordsExcluded != recordsExcluded else { return }
+        self.statisticsExcluded = statisticsExcluded
+        self.analysisExcluded = analysisExcluded
+        self.recordsExcluded = recordsExcluded
+        refreshParticipation()
+    }
+    private func refreshParticipation() {
+        statisticsActivities = activities.filter { !statisticsExcluded.contains($0.id) }
+        analysisActivities = activities.filter { !analysisExcluded.contains($0.id) }
+        guard !statisticsExcluded.isEmpty || !recordsExcluded.isEmpty else { statisticsSummary = summary; return }
+        let year = Calendar.current.component(.year, from: .now)
+        let races = statisticsActivities.filter { $0.kind == .race }
+        func fastest(_ range: ClosedRange<Double>) -> ArchiveActivity? {
+            activities.filter { !recordsExcluded.contains($0.id) && range.contains($0.distanceKm) && Calendar.current.component(.hour, from: $0.date) < 12 }
+                .min { TrainingFormat.seconds($0.duration) < TrainingFormat.seconds($1.duration) }
+        }
+        statisticsSummary = ArchiveSummary(totalDistanceKm: statisticsActivities.reduce(0) { $0 + $1.distanceKm },
+            yearlyDistanceKm: statisticsActivities.filter { Calendar.current.component(.year, from: $0.date) == year }.reduce(0) { $0 + $1.distanceKm },
+            marathonPb: fastest(41...44)?.duration, marathonPbName: nil,
+            halfMarathonPb: fastest(20...23)?.duration, halfMarathonPbName: nil,
+            raceCount: races.count, marathonCount: races.filter { (41...44).contains($0.distanceKm) }.count)
+    }
     @Published var isLoading = false
     @Published var errorMessage: String?
     @Published var routeScanStatus: String?
@@ -34,13 +64,19 @@ final class ArchiveStore: ObservableObject {
     private var cache: HealthArchiveCache?
     private var cachePreparation: Task<Void, Never>?
     private var metricsCache: [String: WorkoutMetricPresentation] = [:]
+    private var presentationDates: [String: Date] = [:]
+    private var rawWorkouts: [String: (date: Date, workout: ExportWorkout)] = [:]
+    private let workoutReads = ArchiveRequestPool<String, ExportWorkout>()
+    private let distanceReads = ArchiveRequestPool<String, [ExportRawSample]>()
+    private let presentationReads = ArchiveRequestPool<String, (ArchiveRouteDetail, WorkoutMetricPresentation)>()
+    private var invalidatedPresentations: Set<String> = []
+    private var presentationVersions: [String: UUID] = [:]
+    private var invalidationTasks: [String: Task<Void, Never>] = [:]
     private var detailCache: [String: ArchiveRouteDetail] = [:]
     private var routeLookup: [String: ArchiveRouteSummary] = [:]
     private var routeScanTask: Task<Void, Never>?
     private var heartRateProfileValue: AnalysisHeartRateProfile?
 
-    private let chartPointLimit = 480
-    private let detailMapPointLimit = 900
 
     func configureCache(_ context: ModelContext) async {
         if let cachePreparation { await cachePreparation.value; return }
@@ -49,6 +85,7 @@ final class ArchiveStore: ObservableObject {
             let cache = await Task.detached(priority: .userInitiated) { HealthArchiveCache(modelContainer: container) }.value
             await cache.configure()
             self.cache = cache
+            for id in self.invalidatedPresentations { try? await cache.invalidatePresentation(id: id, at: .now) }
             if let snapshot = try? await cache.overview(), self.activities.isEmpty {
                 self.activities = snapshot.activities
                 self.summary = snapshot.summary
@@ -67,9 +104,9 @@ final class ArchiveStore: ObservableObject {
         isLoading = true
         errorMessage = nil
         do {
-            if authorize && !UserDefaults.standard.bool(forKey: "healthReadAuthorization-v2") {
+            if authorize && !UserDefaults.standard.bool(forKey: "healthReadAuthorization-v3") {
                 try await health.requestAuthorization(includeExportMetrics: true)
-                UserDefaults.standard.set(true, forKey: "healthReadAuthorization-v2")
+                UserDefaults.standard.set(true, forKey: "healthReadAuthorization-v3")
             }
             let previews = try await health.runningWorkoutPreviews()
             syncPreviewSnapshot = (.now, previews)
@@ -77,7 +114,17 @@ final class ArchiveStore: ObservableObject {
             let halfPB = fastest(in: previews, distance: 20...23)
             let pbIDs = Set([marathonPB?.id, halfPB?.id].compactMap { $0 })
 
-            activities = previews.map { ArchiveActivity(preview: $0, isPb: pbIDs.contains($0.id)) }
+            let nextActivities = previews.map { ArchiveActivity(preview: $0, isPb: pbIDs.contains($0.id)) }
+            let previous = Dictionary(uniqueKeysWithValues: activities.map { ($0.id, $0) })
+            let activeIDs = Set(nextActivities.map(\.id))
+            for activity in nextActivities where previous[activity.id] != nil && previous[activity.id]?.workoutSummarySignature != activity.workoutSummarySignature {
+                invalidateActivityPresentation(id: activity.id)
+            }
+            for id in Set(detailCache.keys).union(metricsCache.keys).union(rawWorkouts.keys).subtracting(activeIDs) {
+                invalidateActivityPresentation(id: id)
+                invalidatedPresentations.remove(id)
+            }
+            activities = nextActivities
             summary = makeSummary(previews: previews, marathonPB: marathonPB, halfPB: halfPB)
             await persistOverview()
 
@@ -94,7 +141,10 @@ final class ArchiveStore: ObservableObject {
     }
 
     func routeDetail(id: String) async throws -> ArchiveRouteDetail {
-        if let detail = detailCache[id] { return detail }
+        let key = readKey(id: id), startedAt = Date.now
+        await invalidationTasks[id]?.value
+        try requireCurrent(key, id: id)
+        if let detail = detailCache[id], presentationCutoff(id: id).map({ (presentationDates[id] ?? .distantPast) >= $0 }) ?? true { return detail }
 
         let activity = activities.first { $0.id == id }
         let recentCutoff = Calendar.current.date(byAdding: .day, value: -7, to: .now) ?? .distantPast
@@ -102,7 +152,7 @@ final class ArchiveStore: ObservableObject {
             ? Date.now.addingTimeInterval(-6 * 60 * 60)
             : nil
         let payload: WorkoutPayload
-        if let cached = try await cache?.workoutPayload(id: id, newerThan: cacheCutoff),
+        if !invalidatedPresentations.contains(id), let cached = try await cache?.workoutPayload(id: id, newerThan: cacheCutoff),
            cached.runningSpeedSamples != nil {
             payload = cached
         } else {
@@ -110,37 +160,76 @@ final class ArchiveStore: ObservableObject {
                 throw LocalArchiveError.workoutUnavailable
             }
             payload = loaded
-            try await cache?.save(payload: loaded)
+            try requireCurrent(key, id: id)
+            try await cache?.save(payload: loaded, readStartedAt: startedAt)
         }
 
-        return await cacheDetail(payload: payload)
+        try requireCurrent(key, id: id)
+        return try await cacheDetail(payload: payload, expectedKey: key)
     }
 
     func cachedActivityPresentation(id: String) async -> (ArchiveRouteDetail?, WorkoutMetricPresentation?) {
+        let key = readKey(id: id)
+        await invalidationTasks[id]?.value
+        guard !Task.isCancelled, key == readKey(id: id) else { return (activityRoutePreview(id: id), nil) }
         let cutoff = presentationCutoff(id: id)
-        var metrics = metricsCache[id]
-        if metrics == nil { metrics = try? await cache?.metrics(id: id, newerThan: cutoff) }
-        if let metrics { metricsCache[id] = metrics }
-        if detailCache[id] == nil,
-           let payload = try? await cache?.workoutPayload(id: id, newerThan: cutoff) {
-            detailCache[id] = makeDetail(payload: payload, name: activities.first { $0.id == id }?.name ?? payload.name)
+        if let cutoff, (presentationDates[id] ?? .distantPast) < cutoff {
+            metricsCache[id] = nil; detailCache[id] = nil
         }
-        return (detailCache[id], metrics)
+        var metrics = metricsCache[id]
+        if metrics == nil, !invalidatedPresentations.contains(id) {
+            let saved = try? await cache?.metricsEntry(id: id, newerThan: cutoff)
+            guard !Task.isCancelled, key == readKey(id: id) else { return (activityRoutePreview(id: id), nil) }
+            metrics = saved?.metrics
+            if let saved { presentationDates[id] = saved.cachedAt }
+        }
+        // Old chart caches predate independent kilometer splits; rebuild once from HealthKit.
+        if metrics?.isCurrentPresentation != true { metrics = nil }
+        metricsCache[id] = metrics
+        if detailCache[id] == nil, !invalidatedPresentations.contains(id),
+           let saved = try? await cache?.workoutPayloadEntry(id: id, newerThan: cutoff) {
+            guard !Task.isCancelled, key == readKey(id: id) else { return (activityRoutePreview(id: id), nil) }
+            let payload = saved.payload, name = activities.first { $0.id == id }?.name ?? saved.payload.name
+            let detail = await Task.detached(priority: .userInitiated) { Self.makeDetail(payload: payload, name: name) }.value
+            guard !Task.isCancelled, key == readKey(id: id) else { return (activityRoutePreview(id: id), nil) }
+            detailCache[id] = detail
+            if presentationDates[id] == nil { presentationDates[id] = saved.cachedAt }
+        }
+        return (detailCache[id] ?? activityRoutePreview(id: id), metrics)
     }
 
     /// Read one set of native data for the map, all five charts, and running-form facts.
-    func activityPresentation(id: String) async throws -> (ArchiveRouteDetail, WorkoutMetricPresentation) {
+    func activityPresentation(id: String, force: Bool = false) async throws -> (ArchiveRouteDetail, WorkoutMetricPresentation) {
+        if force { invalidateActivityPresentation(id: id) }
+        let key = readKey(id: id)
+        return try await presentationReads.value(for: key) { [self] in
+            let result = try await buildActivityPresentation(id: id)
+            guard key == readKey(id: id) else { throw CancellationError() }
+            return result
+        }
+    }
+
+    private func buildActivityPresentation(id: String) async throws -> (ArchiveRouteDetail, WorkoutMetricPresentation) {
+        let key = readKey(id: id), startedAt = Date.now
         let cached = await cachedActivityPresentation(id: id)
-        if let route = cached.0, let metrics = cached.1 { return (route, metrics) }
-        let workout = try await exportWorkout(id: id)
-        let metrics = await Task.detached(priority: .userInitiated) { WorkoutMetricPresentation(workout: workout) }.value
+        try requireCurrent(key, id: id)
+        if let route = detailCache[id], let metrics = cached.1 { return (route, metrics) }
+        async let distances = readDetailDistances(id: id)
+        var workout = try await exportWorkout(id: id)
+        let distanceResult = try await distances
+        workout.distanceSamples = distanceResult.samples
+        if let issue = distanceResult.issue { workout.readIssues["walking_running_distance"] = issue }
+        let snapshot = workout
+        let metrics = await Task.detached(priority: .userInitiated) { WorkoutMetricPresentation(workout: snapshot) }.value
         try Task.checkCancellation()
+        guard key == readKey(id: id) else { throw CancellationError() }
         let activity = activities.first { $0.id == id }
         func samples(_ metric: ExportMetric) -> [MetricSamplePayload] {
             (metrics.series[metric] ?? []).map { MetricSamplePayload(elapsedSeconds: $0.seconds, value: $0.value) }
         }
         var routePoints = workout.points
         if workout.readIssues["gps"] != nil, let saved = try? await cache?.workoutPayload(id: id) { routePoints = saved.routePoints }
+        try requireCurrent(key, id: id)
         let payload = WorkoutPayload(id: id, name: activity?.name ?? "户外跑步", startDate: workout.start,
             distanceKm: workout.distanceKm ?? activity?.distanceKm ?? 0, durationSeconds: workout.duration,
             city: activity?.city ?? "", avgHeartRate: workout.heartRate.map { Int($0.rounded()) },
@@ -151,12 +240,59 @@ final class ArchiveStore: ObservableObject {
             runningSpeedSamples: samples(.speed), intervals: workout.intervals)
         // Transient/partial HealthKit reads must be retried, rather than becoming permanent missing charts.
         if workout.readIssues.isEmpty {
-            try? await cache?.save(payload: payload)
-            try? await cache?.save(metrics: metrics, id: id)
+            try? await cache?.savePresentation(payload: payload, metrics: metrics, readStartedAt: startedAt)
         }
-        if workout.readIssues.isEmpty { metricsCache[id] = metrics }
-        else { metricsCache.removeValue(forKey: id) }
-        return (await cacheDetail(payload: payload, persistRoute: workout.readIssues["gps"] == nil), metrics)
+        try requireCurrent(key, id: id)
+        if workout.readIssues.isEmpty {
+            metricsCache[id] = metrics
+            presentationDates[id] = .now
+            invalidatedPresentations.remove(id)
+        } else { metricsCache.removeValue(forKey: id) }
+        return (try await cacheDetail(payload: payload, persistRoute: workout.readIssues["gps"] == nil, expectedKey: key), metrics)
+    }
+
+    func activityRoutePreview(id: String) -> ArchiveRouteDetail? {
+        if let detail = detailCache[id] { return detail }
+        guard let route = routeLookup[id] else { return nil }
+        return ArchiveRouteDetail(id: route.id, name: route.name, city: route.city,
+            distanceKm: route.distanceKm, elevationGain: route.elevationGain,
+            previewCoordinates: route.previewCoordinates, coordinates: route.previewCoordinates,
+            elevations: [], timeSeries: nil)
+    }
+
+    private func readDetailDistances(id: String) async throws -> (samples: [ExportRawSample], issue: String?) {
+        do {
+            let samples = try await distanceReads.value(for: readKey(id: id)) { [health] in
+                try await health.distanceSamples(forWorkoutID: id)
+            }
+            return (samples, nil)
+        } catch is CancellationError { throw CancellationError() }
+        catch { return ([], error.localizedDescription) }
+    }
+
+    private func readKey(id: String) -> String {
+        if presentationVersions[id] == nil { presentationVersions[id] = UUID() }
+        return id + "|" + presentationVersions[id]!.uuidString
+    }
+
+    private func requireCurrent(_ key: String, id: String) throws {
+        try Task.checkCancellation()
+        guard key == readKey(id: id) else { throw CancellationError() }
+    }
+
+    func invalidateActivityPresentation(id: String) {
+        metricsCache[id] = nil; detailCache[id] = nil; presentationDates[id] = nil; rawWorkouts[id] = nil
+        presentationVersions[id] = UUID()
+        invalidatedPresentations.insert(id)
+        let date = Date.now, previous = invalidationTasks[id], cache = cache
+        invalidationTasks[id] = Task { await previous?.value; try? await cache?.invalidatePresentation(id: id, at: date) }
+    }
+
+    func healthDataDidChange() {
+        syncPreviewSnapshot = nil
+        let cutoff = Date.now.addingTimeInterval(-7 * 86400)
+        for activity in activities where activity.date >= cutoff { invalidateActivityPresentation(id: activity.id) }
+        rawWorkouts.removeAll()
     }
 
     private func presentationCutoff(id: String) -> Date? {
@@ -164,18 +300,28 @@ final class ArchiveStore: ObservableObject {
         return Date.now.addingTimeInterval(-6 * 3600)
     }
 
-    private func cacheDetail(payload: WorkoutPayload, persistRoute: Bool = true) async -> ArchiveRouteDetail {
+    private func cacheDetail(payload: WorkoutPayload, persistRoute: Bool = true, expectedKey: String? = nil) async throws -> ArchiveRouteDetail {
         let id = payload.id
+        let key = expectedKey ?? readKey(id: id)
         let activity = activities.first { $0.id == id }
-        let detail = makeDetail(payload: payload, name: activity?.name ?? payload.name)
-        if let index = activities.firstIndex(where: { $0.id == id }) {
-            activities[index] = ArchiveActivity(activity: activities[index], payload: payload)
-            await persistOverview()
-        }
+        let name = activity?.name ?? payload.name
+        let detail = await Task.detached(priority: .userInitiated) { Self.makeDetail(payload: payload, name: name) }.value
+        try requireCurrent(key, id: id)
         detailCache[id] = detail
-        let route = makeRouteSummary(id: id, name: activity?.name ?? payload.name,
-            distanceKm: payload.distanceKm, points: payload.routePoints)
+        if presentationDates[id] == nil { presentationDates[id] = .now }
+        if let index = activities.firstIndex(where: { $0.id == id }) {
+            let updated = ArchiveActivity(activity: activities[index], payload: payload)
+            if updated != activities[index] {
+                activities[index] = updated
+                await persistOverview()
+            }
+        }
+        try requireCurrent(key, id: id)
+        let route = payload.routePoints.count > 1 ? ArchiveRouteSummary(id: id, name: name,
+            city: payload.city, distanceKm: payload.distanceKm, elevationGain: detail.elevationGain,
+            previewCoordinates: detail.previewCoordinates) : nil
         if persistRoute { try? await cache?.saveRoute(id: id, summary: route) }
+        try requireCurrent(key, id: id)
         if let route { upsertRoute(route) }
         return detail
     }
@@ -191,15 +337,20 @@ final class ArchiveStore: ObservableObject {
 
     /// Raw WGS-84 samples for GPX and distance efforts; never use reduced display points.
     func fullRoutePoints(id: String) async throws -> [RoutePointPayload] {
+        let key = readKey(id: id)
+        await invalidationTasks[id]?.value
+        try requireCurrent(key, id: id)
         let activity = activities.first { $0.id == id }
         let recent = (activity?.date ?? .distantPast) > Date.now.addingTimeInterval(-7 * 86400)
         let cutoff = recent ? Date.now.addingTimeInterval(-6 * 3600) : nil
-        if let payload = try await cache?.workoutPayload(id: id, newerThan: cutoff), !payload.routePoints.isEmpty {
+        if !invalidatedPresentations.contains(id), let payload = try await cache?.workoutPayload(id: id, newerThan: cutoff), !payload.routePoints.isEmpty {
+            try requireCurrent(key, id: id)
             return payload.routePoints
         }
         guard let points = try await health.routePoints(forWorkoutID: id), points.count > 1 else {
             throw JournalError.noRoute
         }
+        try requireCurrent(key, id: id)
         return points
     }
 
@@ -225,12 +376,26 @@ final class ArchiveStore: ObservableObject {
 
     func prepareAnalysisExport() async throws {
         try await health.requestAuthorization(includeExportMetrics: true)
-        // Refresh HKWorkout statistics after any newly granted read permissions.
+        // Re-read native samples after newly granted permissions, even if a recent
+        // permission-limited read returned no data without a HealthKit error.
+        for id in Set(presentationVersions.keys).union(rawWorkouts.keys).union(metricsCache.keys) { invalidateActivityPresentation(id: id) }
         _ = try await health.runningWorkoutPreviews()
     }
 
     func exportWorkout(id: String) async throws -> ExportWorkout {
-        var workout = try await health.exportWorkout(id: id)
+        let key = readKey(id: id)
+        var workout: ExportWorkout
+        if let saved = rawWorkouts[id], Date.now.timeIntervalSince(saved.date) < 120 {
+            workout = saved.workout
+        } else {
+            workout = try await workoutReads.value(for: key) { [health] in try await health.exportWorkout(id: id) }
+            try Task.checkCancellation()
+            guard key == readKey(id: id) else { throw CancellationError() }
+            if workout.readIssues.isEmpty {
+                rawWorkouts[id] = (.now, workout)
+                if rawWorkouts.count > 3, let oldest = rawWorkouts.min(by: { $0.value.date < $1.value.date })?.key { rawWorkouts[oldest] = nil }
+            }
+        }
         workout.preferredAppleHeartRateZones = heartRateProfileValue?.preferredZones
         return workout
     }
@@ -300,7 +465,7 @@ final class ArchiveStore: ObservableObject {
                 let points = try await health.routePoints(forWorkoutID: activity.id) ?? []
                 try Task.checkCancellation()
                 guard activities.contains(where: { $0.id == activity.id }) else { continue }
-                let summary = makeRouteSummary(
+                let summary = Self.makeRouteSummary(
                     id: activity.id,
                     name: activity.name,
                     distanceKm: activity.distanceKm,
@@ -371,7 +536,7 @@ final class ArchiveStore: ObservableObject {
         return String(format: "%02d:%02d:%02d", total / 3600, total / 60 % 60, total % 60)
     }
 
-    private func makeRouteSummary(
+    nonisolated private static func makeRouteSummary(
         id: String,
         name: String,
         distanceKm: Double,
@@ -389,14 +554,14 @@ final class ArchiveStore: ObservableObject {
         )
     }
 
-    private func makeDetail(payload: WorkoutPayload, name: String) -> ArchiveRouteDetail {
+    nonisolated private static func makeDetail(payload: WorkoutPayload, name: String) -> ArchiveRouteDetail {
         let points = payload.routePoints.sorted { $0.timestamp < $1.timestamp }
-        let chartPoints = sample(points: points, limit: chartPointLimit)
+        let chartPoints = sample(points: points, limit: 480)
         let elapsed = chartPoints.map { max(0, $0.timestamp.timeIntervalSince(payload.startDate)) }
         let pace = paceValues(payload: payload, points: points, targetElapsed: elapsed)
         let heart = sample(
             items: payload.heartRateSamples.sorted { $0.elapsedSeconds < $1.elapsedSeconds },
-            limit: chartPointLimit
+            limit: 480
         )
         let series = ArchiveTimeSeries(
             elapsed: elapsed,
@@ -412,13 +577,13 @@ final class ArchiveStore: ObservableObject {
             distanceKm: payload.distanceKm,
             elevationGain: elevationGain(points.map(\.altitude)),
             previewCoordinates: sample(points: points, limit: 300).map { [$0.longitude, $0.latitude] },
-            coordinates: sample(points: points, limit: detailMapPointLimit).map { [$0.longitude, $0.latitude] },
+            coordinates: sample(points: points, limit: 900).map { [$0.longitude, $0.latitude] },
             elevations: points.map(\.altitude),
             timeSeries: series
         )
     }
 
-    private func paceValues(
+    nonisolated private static func paceValues(
         payload: WorkoutPayload,
         points: [RoutePointPayload],
         targetElapsed: [Double]
@@ -442,7 +607,7 @@ final class ArchiveStore: ObservableObject {
         }
     }
 
-    private func nearestHealthSpeeds(
+    nonisolated private static func nearestHealthSpeeds(
         samples: [MetricSamplePayload],
         targetElapsed: [Double]
     ) -> [Double?] {
@@ -462,7 +627,7 @@ final class ArchiveStore: ObservableObject {
         }
     }
 
-    private func rollingRouteSpeeds(
+    nonisolated private static func rollingRouteSpeeds(
         points: [RoutePointPayload],
         workoutStart: Date,
         targetElapsed: [Double]
@@ -495,7 +660,7 @@ final class ArchiveStore: ObservableObject {
         }
     }
 
-    private func lowerBound(_ values: [Double], value: Double) -> Int {
+    nonisolated private static func lowerBound(_ values: [Double], value: Double) -> Int {
         var lower = 0
         var upper = values.count
         while lower < upper {
@@ -506,7 +671,7 @@ final class ArchiveStore: ObservableObject {
         return min(lower, max(values.count - 1, 0))
     }
 
-    private func medianSmoothed(_ values: [Double?], radius: Int) -> [Double?] {
+    nonisolated private static func medianSmoothed(_ values: [Double?], radius: Int) -> [Double?] {
         values.indices.map { index in
             guard values[index] != nil else { return nil }
             let lower = max(values.startIndex, index - radius)
@@ -517,12 +682,12 @@ final class ArchiveStore: ObservableObject {
         }
     }
 
-    private func validRunningSpeed(_ speed: Double?) -> Bool {
+    nonisolated private static func validRunningSpeed(_ speed: Double?) -> Bool {
         guard let speed else { return false }
         return speed.isFinite && (0.4...10).contains(speed)
     }
 
-    private func routeDistanceMeters(_ first: RoutePointPayload, _ second: RoutePointPayload) -> Double {
+    nonisolated private static func routeDistanceMeters(_ first: RoutePointPayload, _ second: RoutePointPayload) -> Double {
         let latitude1 = first.latitude * .pi / 180
         let latitude2 = second.latitude * .pi / 180
         let deltaLatitude = (second.latitude - first.latitude) * .pi / 180
@@ -532,19 +697,19 @@ final class ArchiveStore: ObservableObject {
         return 6_371_000 * 2 * atan2(sqrt(value), sqrt(max(0, 1 - value)))
     }
 
-    private func sample(points: [RoutePointPayload], limit: Int) -> [RoutePointPayload] {
+    nonisolated private static func sample(points: [RoutePointPayload], limit: Int) -> [RoutePointPayload] {
         guard points.count > limit, limit > 1 else { return points }
         let step = Double(points.count - 1) / Double(limit - 1)
         return (0..<limit).map { points[Int((Double($0) * step).rounded())] }
     }
 
-    private func sample<T>(items: [T], limit: Int) -> [T] {
+    nonisolated private static func sample<T>(items: [T], limit: Int) -> [T] {
         guard items.count > limit, limit > 1 else { return items }
         let step = Double(items.count - 1) / Double(limit - 1)
         return (0..<limit).map { items[Int((Double($0) * step).rounded())] }
     }
 
-    private func elevationGain(_ values: [Double]) -> Double {
+    nonisolated private static func elevationGain(_ values: [Double]) -> Double {
         guard values.count > 1 else { return 0 }
         return values.dropFirst().enumerated().reduce(0) { result, pair in
             let change = pair.element - values[pair.offset]

@@ -51,9 +51,29 @@
 		F10000000000000000000004 /* TrainingExecution.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000000000000000000004 /* TrainingExecution.swift */; };
 		F10000000000000000000005 /* TrainingExecutionViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000000000000000000005 /* TrainingExecutionViews.swift */; };
 		F10000000000000000000006 /* TrainingFeedback.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000000000000000000006 /* TrainingFeedback.swift */; };
-		F10000000000000000000007 /* TrainingFeedbackViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000000000000000000007 /* TrainingFeedbackViews.swift */; };
 		F10000000000000000000009 /* TrainingPhaseViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000000000000000000009 /* TrainingPhaseViews.swift */; };
+		F1000000000000000000000E /* RouteAtlasViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = F2000000000000000000000E /* RouteAtlasViews.swift */; };
+		F1000000000000000000000D /* RouteAtlasMap.swift in Sources */ = {isa = PBXBuildFile; fileRef = F2000000000000000000000D /* RouteAtlasMap.swift */; };
+		F1000000000000000000000C /* RouteAtlasStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = F2000000000000000000000C /* RouteAtlasStore.swift */; };
+		F1000000000000000000000B /* RouteAtlas.swift in Sources */ = {isa = PBXBuildFile; fileRef = F2000000000000000000000B /* RouteAtlas.swift */; };
+		F1000000000000000000000A /* MapCoordinates.swift in Sources */ = {isa = PBXBuildFile; fileRef = F2000000000000000000000A /* MapCoordinates.swift */; };
 		F10000000000000000000008 /* TrainingPhase.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000000000000000000008 /* TrainingPhase.swift */; };
+		D10000000000000000000004 /* TrainingOverviewViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = D20000000000000000000004 /* TrainingOverviewViews.swift */; };
+		D10000000000000000000005 /* ActivityTrainingAnalysisViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = D20000000000000000000005 /* ActivityTrainingAnalysisViews.swift */; };
+		D10000000000000000000006 /* ActivityAnalysisPresentation.swift in Sources */ = {isa = PBXBuildFile; fileRef = D20000000000000000000006 /* ActivityAnalysisPresentation.swift */; };
+		F10000000000000000000010 /* ActivityRecordToolsViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000000000000000000010 /* ActivityRecordToolsViews.swift */; };
+		F10000000000000000000011 /* CourseLibraryViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000000000000000000011 /* CourseLibraryViews.swift */; };
+		F10000000000000000000012 /* ShareContent.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000000000000000000012 /* ShareContent.swift */; };
+		F10000000000000000000013 /* YearHeatmap.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000000000000000000013 /* YearHeatmap.swift */; };
+		F10000000000000000000014 /* YearHeatmapViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000000000000000000014 /* YearHeatmapViews.swift */; };
+		F10000000000000000000015 /* RouteRunComparison.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000000000000000000015 /* RouteRunComparison.swift */; };
+		F10000000000000000000016 /* RouteRunComparisonViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000000000000000000016 /* RouteRunComparisonViews.swift */; };
+		D10000000000000000000007 /* ActivityRunSegments.swift in Sources */ = {isa = PBXBuildFile; fileRef = D20000000000000000000007 /* ActivityRunSegments.swift */; };
+		D10000000000000000000008 /* ActivitySegmentsPresentation.swift in Sources */ = {isa = PBXBuildFile; fileRef = D20000000000000000000008 /* ActivitySegmentsPresentation.swift */; };
+		D10000000000000000000009 /* ActivityCharts.swift in Sources */ = {isa = PBXBuildFile; fileRef = D20000000000000000000009 /* ActivityCharts.swift */; };
+		D1000000000000000000000A /* ActivityHeroMap.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2000000000000000000000A /* ActivityHeroMap.swift */; };
+		D1000000000000000000000B /* ActivityChartTimeline.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2000000000000000000000B /* ActivityChartTimeline.swift */; };
+		D1000000000000000000000C /* ActivityKilometerSplits.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2000000000000000000000C /* ActivityKilometerSplits.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -104,9 +124,29 @@
 		F20000000000000000000004 /* TrainingExecution.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TrainingExecution.swift; sourceTree = "<group>"; };
 		F20000000000000000000005 /* TrainingExecutionViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TrainingExecutionViews.swift; sourceTree = "<group>"; };
 		F20000000000000000000006 /* TrainingFeedback.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TrainingFeedback.swift; sourceTree = "<group>"; };
-		F20000000000000000000007 /* TrainingFeedbackViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TrainingFeedbackViews.swift; sourceTree = "<group>"; };
 		F20000000000000000000009 /* TrainingPhaseViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TrainingPhaseViews.swift; sourceTree = "<group>"; };
+		F2000000000000000000000E /* RouteAtlasViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RouteAtlasViews.swift; sourceTree = "<group>"; };
+		F2000000000000000000000D /* RouteAtlasMap.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RouteAtlasMap.swift; sourceTree = "<group>"; };
+		F2000000000000000000000C /* RouteAtlasStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RouteAtlasStore.swift; sourceTree = "<group>"; };
+		F2000000000000000000000B /* RouteAtlas.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RouteAtlas.swift; sourceTree = "<group>"; };
+		F2000000000000000000000A /* MapCoordinates.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MapCoordinates.swift; sourceTree = "<group>"; };
 		F20000000000000000000008 /* TrainingPhase.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TrainingPhase.swift; sourceTree = "<group>"; };
+		D20000000000000000000004 /* TrainingOverviewViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TrainingOverviewViews.swift; sourceTree = "<group>"; };
+		D20000000000000000000005 /* ActivityTrainingAnalysisViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ActivityTrainingAnalysisViews.swift; sourceTree = "<group>"; };
+		D20000000000000000000006 /* ActivityAnalysisPresentation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ActivityAnalysisPresentation.swift; sourceTree = "<group>"; };
+		F20000000000000000000010 /* ActivityRecordToolsViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ActivityRecordToolsViews.swift; sourceTree = "<group>"; };
+		F20000000000000000000011 /* CourseLibraryViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CourseLibraryViews.swift; sourceTree = "<group>"; };
+		F20000000000000000000012 /* ShareContent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareContent.swift; sourceTree = "<group>"; };
+		F20000000000000000000013 /* YearHeatmap.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YearHeatmap.swift; sourceTree = "<group>"; };
+		F20000000000000000000014 /* YearHeatmapViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YearHeatmapViews.swift; sourceTree = "<group>"; };
+		F20000000000000000000015 /* RouteRunComparison.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RouteRunComparison.swift; sourceTree = "<group>"; };
+		F20000000000000000000016 /* RouteRunComparisonViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RouteRunComparisonViews.swift; sourceTree = "<group>"; };
+		D20000000000000000000007 /* ActivityRunSegments.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ActivityRunSegments.swift; sourceTree = "<group>"; };
+		D20000000000000000000008 /* ActivitySegmentsPresentation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ActivitySegmentsPresentation.swift; sourceTree = "<group>"; };
+		D20000000000000000000009 /* ActivityCharts.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ActivityCharts.swift; sourceTree = "<group>"; };
+		D2000000000000000000000A /* ActivityHeroMap.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ActivityHeroMap.swift; sourceTree = "<group>"; };
+		D2000000000000000000000B /* ActivityChartTimeline.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ActivityChartTimeline.swift; sourceTree = "<group>"; };
+		D2000000000000000000000C /* ActivityKilometerSplits.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ActivityKilometerSplits.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -143,8 +183,12 @@
 				C20000000000000000000006 /* AITrainingViews.swift */,
 				F20000000000000000000001 /* RuntimeSupport.swift */,
 				F20000000000000000000003 /* TrainingDashboard.swift */,
-				F20000000000000000000007 /* TrainingFeedbackViews.swift */,
 				F20000000000000000000009 /* TrainingPhaseViews.swift */,
+				F2000000000000000000000E /* RouteAtlasViews.swift */,
+				F2000000000000000000000D /* RouteAtlasMap.swift */,
+				F2000000000000000000000C /* RouteAtlasStore.swift */,
+				F2000000000000000000000B /* RouteAtlas.swift */,
+				F2000000000000000000000A /* MapCoordinates.swift */,
 				F20000000000000000000008 /* TrainingPhase.swift */,
 				F20000000000000000000006 /* TrainingFeedback.swift */,
 				F20000000000000000000005 /* TrainingExecutionViews.swift */,
@@ -153,6 +197,22 @@
 				D20000000000000000000001 /* TrainingAnalysisMath.swift */,
 				D20000000000000000000002 /* TrainingAnalysisStore.swift */,
 				D20000000000000000000003 /* TrainingAnalysisViews.swift */,
+				F20000000000000000000016 /* RouteRunComparisonViews.swift */,
+				F20000000000000000000015 /* RouteRunComparison.swift */,
+				F20000000000000000000014 /* YearHeatmapViews.swift */,
+				F20000000000000000000013 /* YearHeatmap.swift */,
+				F20000000000000000000012 /* ShareContent.swift */,
+				F20000000000000000000011 /* CourseLibraryViews.swift */,
+				F20000000000000000000010 /* ActivityRecordToolsViews.swift */,
+				D20000000000000000000007 /* ActivityRunSegments.swift */,
+				D20000000000000000000008 /* ActivitySegmentsPresentation.swift */,
+				D20000000000000000000009 /* ActivityCharts.swift */,
+				D2000000000000000000000A /* ActivityHeroMap.swift */,
+				D2000000000000000000000B /* ActivityChartTimeline.swift */,
+				D2000000000000000000000C /* ActivityKilometerSplits.swift */,
+				D20000000000000000000006 /* ActivityAnalysisPresentation.swift */,
+				D20000000000000000000005 /* ActivityTrainingAnalysisViews.swift */,
+				D20000000000000000000004 /* TrainingOverviewViews.swift */,
 				E20000000000000000000004 /* WatchTrainingViews.swift */,
 				E20000000000000000000003 /* WatchWorkoutBridge.swift */,
 				E20000000000000000000002 /* WatchPlanSync.swift */,
@@ -282,8 +342,12 @@
 				C10000000000000000000006 /* AITrainingViews.swift in Sources */,
 				F10000000000000000000001 /* RuntimeSupport.swift in Sources */,
 				F10000000000000000000003 /* TrainingDashboard.swift in Sources */,
-				F10000000000000000000007 /* TrainingFeedbackViews.swift in Sources */,
 				F10000000000000000000009 /* TrainingPhaseViews.swift in Sources */,
+				F1000000000000000000000E /* RouteAtlasViews.swift in Sources */,
+				F1000000000000000000000D /* RouteAtlasMap.swift in Sources */,
+				F1000000000000000000000C /* RouteAtlasStore.swift in Sources */,
+				F1000000000000000000000B /* RouteAtlas.swift in Sources */,
+				F1000000000000000000000A /* MapCoordinates.swift in Sources */,
 				F10000000000000000000008 /* TrainingPhase.swift in Sources */,
 				F10000000000000000000006 /* TrainingFeedback.swift in Sources */,
 				F10000000000000000000005 /* TrainingExecutionViews.swift in Sources */,
@@ -292,6 +356,22 @@
 				D10000000000000000000001 /* TrainingAnalysisMath.swift in Sources */,
 				D10000000000000000000002 /* TrainingAnalysisStore.swift in Sources */,
 				D10000000000000000000003 /* TrainingAnalysisViews.swift in Sources */,
+				F10000000000000000000016 /* RouteRunComparisonViews.swift in Sources */,
+				F10000000000000000000015 /* RouteRunComparison.swift in Sources */,
+				F10000000000000000000014 /* YearHeatmapViews.swift in Sources */,
+				F10000000000000000000013 /* YearHeatmap.swift in Sources */,
+				F10000000000000000000012 /* ShareContent.swift in Sources */,
+				F10000000000000000000011 /* CourseLibraryViews.swift in Sources */,
+				F10000000000000000000010 /* ActivityRecordToolsViews.swift in Sources */,
+				D10000000000000000000007 /* ActivityRunSegments.swift in Sources */,
+				D10000000000000000000008 /* ActivitySegmentsPresentation.swift in Sources */,
+				D10000000000000000000009 /* ActivityCharts.swift in Sources */,
+				D1000000000000000000000A /* ActivityHeroMap.swift in Sources */,
+				D1000000000000000000000B /* ActivityChartTimeline.swift in Sources */,
+				D1000000000000000000000C /* ActivityKilometerSplits.swift in Sources */,
+				D10000000000000000000006 /* ActivityAnalysisPresentation.swift in Sources */,
+				D10000000000000000000005 /* ActivityTrainingAnalysisViews.swift in Sources */,
+				D10000000000000000000004 /* TrainingOverviewViews.swift in Sources */,
 				E10000000000000000000004 /* WatchTrainingViews.swift in Sources */,
 				E10000000000000000000003 /* WatchWorkoutBridge.swift in Sources */,
 				E10000000000000000000002 /* WatchPlanSync.swift in Sources */,

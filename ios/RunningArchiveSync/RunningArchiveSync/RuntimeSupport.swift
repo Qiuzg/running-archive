@@ -27,6 +27,70 @@ struct ArchiveRefreshRequest {
     var changed = false
 }
 
+/// Share a native read while keeping each caller's cancellation independent.
+@MainActor
+final class ArchiveRequestPool<Key: Hashable, Value> {
+    private struct Entry {
+        let id: UUID
+        let task: Task<Void, Never>
+        var waiters: [UUID: ArchiveQueryContinuation<Value>]
+    }
+    private var entries: [Key: Entry] = [:]
+
+    func value(for key: Key, operation: @escaping @MainActor () async throws -> Value) async throws -> Value {
+        let waiterID = UUID(), state = ArchiveQueryContinuation<Value>()
+        return try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            return try await withCheckedThrowingContinuation { continuation in
+                state.start(continuation, execute: {
+                    if var entry = entries[key] {
+                        entry.waiters[waiterID] = state
+                        entries[key] = entry
+                    } else {
+                        let id = UUID()
+                        let task = Task { @MainActor in
+                            let result: Result<Value, Error>
+                            do { result = .success(try await operation()) }
+                            catch { result = .failure(error) }
+                            self.finish(key: key, id: id, result: result)
+                        }
+                        entries[key] = Entry(id: id, task: task, waiters: [waiterID: state])
+                    }
+                }, stop: { Task { @MainActor in self.removeWaiter(waiterID, key: key) } })
+            }
+        } onCancel: { state.cancel() }
+    }
+
+    func cancelAll() {
+        let active = entries.values
+        entries.removeAll()
+        for entry in active {
+            entry.task.cancel()
+            entry.waiters.values.forEach { $0.resume(throwing: CancellationError()) }
+        }
+    }
+
+    private func removeWaiter(_ waiterID: UUID, key: Key) {
+        guard var entry = entries[key] else { return }
+        entry.waiters.removeValue(forKey: waiterID)
+        if entry.waiters.isEmpty {
+            entries[key] = nil
+            entry.task.cancel()
+        } else { entries[key] = entry }
+    }
+
+    private func finish(key: Key, id: UUID, result: Result<Value, Error>) {
+        guard let entry = entries[key], entry.id == id else { return }
+        entries[key] = nil
+        for waiter in entry.waiters.values {
+            switch result {
+            case .success(let value): waiter.resume(returning: value)
+            case .failure(let error): waiter.resume(throwing: error)
+            }
+        }
+    }
+}
+
 /// All callers await the same drain. Only new data or stronger capabilities need another pass.
 @MainActor
 final class ArchiveRefreshGate {

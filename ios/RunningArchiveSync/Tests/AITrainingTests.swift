@@ -62,6 +62,92 @@ final class DeepSeekMockProtocol: URLProtocol {
         rejects { $0.sessions[1].kind = .easy; $0.sessions[1].duration_minutes = 40; $0.sessions[1].steps = $0.sessions[0].steps }
         rejects { $0.sessions[1].distance_km = 5 }
         rejects { $0.adjustments = [AITrainingAdjustment(date: "2027-01-01", change: "改变", reason: "原因", evidence_ids: [])] }
+        // Regression: Nov 8 race must survive a 50-minute weekday budget and Saturday long run.
+        let raceStart = AIDate.parse("2026-11-03", calendar: calendar)!
+        var raceProfile = AITrainingProfile()
+        raceProfile.targetDate = AIDate.parse("2026-11-08", calendar: calendar)!
+        raceProfile.targetDistanceKm = 42.195
+        raceProfile.targetSeconds = 12000
+        raceProfile.availableDays = [2, 4, 6]
+        raceProfile.minutesPerDay = 50
+        raceProfile.longRunDay = 6
+        raceProfile.longRunMinutes = 90
+        var racePlan = plan()
+        racePlan.sessions = (0..<7).map { .rest(on: AIDate.key(calendar.date(byAdding: .day, value: $0, to: raceStart)!, calendar: calendar)) }
+        func raceValid(_ value: AITrainingPlan, _ p: AITrainingProfile? = nil) throws {
+            try value.validate(profile: p ?? raceProfile, start: raceStart, evidenceIDs: [], calendar: calendar)
+        }
+        do { try raceValid(racePlan); fatalError("Race date accepted as rest") } catch {}
+        var race = racePlan.sessions[5]
+        race.kind = .race; race.distance_km = 42.195; race.duration_minutes = 210
+        race.steps = [.init(phase: "热身", minutes: 5, instructions: "准备"),
+                      .init(phase: "主体", minutes: 200, instructions: "比赛"),
+                      .init(phase: "放松", minutes: 5, instructions: "步行")]
+        racePlan.sessions[5] = race
+        try raceValid(racePlan)
+        var untimedRace = raceProfile; untimedRace.targetSeconds = nil
+        try raceValid(racePlan, untimedRace)
+        var wrongDistance = racePlan; wrongDistance.sessions[5].distance_km = 5
+        do { try raceValid(wrongDistance); fatalError("Shortened race accepted") } catch {}
+        var wrongKind = racePlan; wrongKind.sessions[5].kind = .easy
+        do { try raceValid(wrongKind); fatalError("Race replaced by easy accepted") } catch {}
+        var wrongDay = racePlan; wrongDay.sessions[4] = race; wrongDay.sessions[4].date = "2026-11-07"
+        do { try raceValid(wrongDay); fatalError("Non-target race bypassed ordinary budget") } catch {}
+        var noRace = raceProfile; noRace.targetDate = nil
+        do { try raceValid(racePlan, noRace); fatalError("Undated goal bypassed availability") } catch {}
+        var raceV2 = racePlan; raceV2.schema_version = 2; raceV2.sessions[5].steps = []
+        raceV2.sessions[5].workout = RunWorkoutStructure(warmup: .init(value: 300),
+            blocks: [.init(steps: [.init(step: .init(goal: .distance, value: 42195, estimated_seconds: 12000))])], cooldown: .init(value: 300))
+        try raceValid(raceV2)
+        try raceV2.validateAnalysis(nil) // A target time is not permission to invent a pace alert.
+        _ = try raceV2.sessions[5].resolvedWorkout()
+        var shortRace = raceV2
+        shortRace.sessions[5].workout!.blocks[0].steps[0].step.value = 5000
+        do { try raceValid(shortRace); fatalError("Race display distance differed from Watch execution") } catch {}
+        var badStructure = raceV2; badStructure.sessions[5].duration_minutes = 200
+        do { try raceValid(badStructure); fatalError("Race bypassed segment validation") } catch {}
+        // An elapsed target remains context, even without evidence that the user raced.
+        let afterRace = AIDate.parse("2026-11-09", calendar: calendar)!
+        try raceProfile.validate(now: afterRace)
+        assert(raceProfile.targetDate == AIDate.parse("2026-11-08", calendar: calendar))
+        var postRacePlan = raceV2
+        postRacePlan.stage = "规律训练"
+        postRacePlan.sessions = (0..<7).map { .rest(on: AIDate.key(calendar.date(byAdding: .day, value: $0, to: afterRace)!, calendar: calendar)) }
+        let ordinaryWorkout = RunWorkoutStructure(warmup: .init(value: 300),
+            blocks: [.init(steps: [.init(step: .init(value: 1200))])], cooldown: .init(value: 300))
+        postRacePlan.sessions[1] = AITrainingSession(date: "2026-11-10", kind: .easy, duration_minutes: 30,
+            intensity: "可以完整交谈", purpose: "保持规律跑步", steps: [], evidence_ids: [], workout: ordinaryWorkout)
+        func postRaceValid(_ value: AITrainingPlan) throws {
+            try value.validate(profile: raceProfile, start: afterRace, evidenceIDs: [], calendar: calendar)
+        }
+        try postRaceValid(postRacePlan)
+        assert(!postRacePlan.sessions.contains { $0.kind == .race }) // No participation/completion was inferred.
+        assert(postRacePlan.sessions.first?.date == "2026-11-09" && postRacePlan.sessions.last?.date == "2026-11-15")
+        var backdated = postRacePlan; backdated.sessions[0].date = "2026-11-08"
+        do { try postRaceValid(backdated); fatalError("Past event was inserted into future plan") } catch {}
+        var oversizedAfterRace = postRacePlan
+        oversizedAfterRace.sessions[1].duration_minutes = 210
+        do { try postRaceValid(oversizedAfterRace); fatalError("Past event disabled ordinary training budget") } catch {}
+        // Future target-day constraints still apply on the eve of the same race.
+        try raceProfile.validate(now: raceStart)
+        var futureRaceRest = raceV2; futureRaceRest.sessions[5] = .rest(on: "2026-11-08")
+        do { try raceValid(futureRaceRest); fatalError("Future race may not become rest") } catch {}
+        assert(AITrainingPrompt.system.contains("不得把日期已过当作已参赛或已完赛的证明"))
+        assert(AITrainingPrompt.system.contains("未读取到对应跑步同样不能证明用户未参赛"))
+        var briefPlan = plan()
+        do { try briefPlan.validatePresentation(); fatalError("Fresh output accepted without brief") } catch {}
+        briefPlan.brief = .init(focus: "赛前减少训练量", observations: ["近期长跑较多，留出恢复时间"], actions: ["11月8日参加目标赛事"])
+        try briefPlan.validatePresentation()
+        var verbose = briefPlan; verbose.brief!.actions = [String(repeating: "字", count: 91)]
+        do { try verbose.validatePresentation(); fatalError("Long wall of text accepted") } catch {}
+        verbose = briefPlan; verbose.brief!.observations = ["fullEffortConfirmed=true"]
+        do { try verbose.validatePresentation(); fatalError("Internal field accepted in reading layer") } catch {}
+        verbose = briefPlan; verbose.brief!.actions = []
+        do { try verbose.validatePresentation(); fatalError("Empty actions accepted") } catch {}
+        let legacyBrief = try JSONDecoder().decode(AITrainingPlan.self, from: JSONEncoder().encode(plan()))
+        assert(legacyBrief.brief == nil)
+        let briefRestored = try JSONDecoder().decode(AITrainingPlan.self, from: JSONEncoder().encode(briefPlan))
+        assert(briefRestored == briefPlan)
         assert(AIDate.weekday(start, calendar: calendar) == 1)
         assert(AIDate.parse("2026-02-30", calendar: calendar) == nil)
         assert(AIDate.parse("2026-1-1", calendar: calendar) == nil)
@@ -153,6 +239,16 @@ final class DeepSeekMockProtocol: URLProtocol {
         assert(!inputJSON.contains("\"average_heart_rate_bpm\":0"))
         let payload = try JSONSerialization.jsonObject(with: input.encoded()) as! [String: Any]
         assert(payload["current_plan"] == nil && payload["completed"] == nil)
+        let objectiveFingerprint = try input.fingerprint()
+        input.subjective_feedback = [RunSubjectiveFeedback(id: "feedback:legacy-run", activity_id: "legacy-run",
+            workout_start: day, effort_1_to_10: 9, feeling: nil, post_run_fatigue: nil,
+            ratings_recorded_at: day, ratings_updated_at: day, note: "private legacy feedback", note_updated_at: day)]
+        let legacyInputJSON = String(decoding: try input.encoded(), as: UTF8.self)
+        assert(!legacyInputJSON.contains("subjective_feedback") && !legacyInputJSON.contains("private legacy feedback"))
+        assert(!input.evidenceIDs.contains("feedback:legacy-run"))
+        let legacyFingerprint = try input.fingerprint()
+        assert(legacyFingerprint == objectiveFingerprint)
+        input.subjective_feedback = nil
         assert(!AITrainingPrompt.system.contains("completed") && !AITrainingPrompt.system.contains("相较原计划"))
         assert(!AITrainingPrompt.system.contains("adjustments"))
         assert(AITrainingConfiguration().endpoint?.absoluteString == "https://api.deepseek.com/chat/completions")
@@ -361,6 +457,6 @@ final class DeepSeekMockProtocol: URLProtocol {
         disk.completed = [AICompletedSession(session: result.sessions[0], activityIDs: ["run-1"])]
         let restored = try JSONDecoder().decode(AITrainingDiskState.self, from: JSONEncoder().encode(disk))
         assert(restored.revisions[0].plan == result && restored.completed[0].activityIDs == ["run-1"])
-        print("PASS: analysis evidence allowlist/privacy, calibrated pace gate, old revision compatibility; plain-text connection test/disabled thinking/no health payload, keep-alive whitespace, malformed protocol/localized errors/truncation/filtering/model-list errors, recovery daily medians/source dedup, overlapping/multi-source sleep union, partial windows/missing values/privacy, fresh-plan payload excludes old plans/completion, new response without adjustments, legacy history decoding, PB methods/exclusions/evidence IDs, persistent overview round-trip, authenticated model listing/dedup/errors, seven-day schema, dates, schedule/time limits, steps, references, pace, missing data, annual totals, privacy payload, model/endpoint, mocked DeepSeek success/errors, plan history round-trip")
+        print("PASS: elapsed target remains context without inferred participation, future-window and race-day constraints retained; analysis evidence allowlist/privacy, calibrated pace gate, old revision compatibility; plain-text connection test/disabled thinking/no health payload, keep-alive whitespace, malformed protocol/localized errors/truncation/filtering/model-list errors, recovery daily medians/source dedup, overlapping/multi-source sleep union, partial windows/missing values/privacy, fresh-plan payload excludes old plans/completion, new response without adjustments, legacy history decoding, PB methods/exclusions/evidence IDs, persistent overview round-trip, authenticated model listing/dedup/errors, seven-day schema, dates, schedule/time limits, steps, references, pace, missing data, annual totals, privacy payload, model/endpoint, mocked DeepSeek success/errors, plan history round-trip")
     }
 }

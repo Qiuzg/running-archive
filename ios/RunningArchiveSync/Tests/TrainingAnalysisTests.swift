@@ -389,6 +389,17 @@ import Foundation
         check(dashboard.weeks.count == 8 && dashboard.current.start == monday, "dashboard explicitly uses eight Monday-based weeks regardless of locale")
         check(dashboard.current.count == 2 && dashboard.previous.count == 1, "week boundaries exclude future workouts")
         check(dashboard.current.measured == 1 && !dashboard.current.complete, "pending load cannot appear as complete zero")
+        check(dashboard.current.activityIDs == ["pending", "run"], "selected-week records match eligible summaries and use newest-first order")
+        check(dashboard.previous.activityIDs == ["last-week"], "week drill-down keeps the preceding Sunday's record out of the current week")
+        check(dashboard.week(containing: monday, calendar: sundayCalendar)?.id == dashboard.current.id,
+              "selection includes Monday boundary despite a Sunday-first device calendar")
+        check(dashboard.week(containing: monday.addingTimeInterval(-1), calendar: c)?.id == dashboard.previous.id,
+              "selection before Monday belongs to the preceding week")
+        check(dashboard.week(containing: nil, calendar: c) == nil, "absent chart selection can fall back to the current week")
+        check(dashboard.week(containing: dashboard.weeks[0].start.addingTimeInterval(-1), calendar: c) == nil,
+              "selection before the displayed history does not fabricate a week")
+        check(dashboard.week(containing: c.date(byAdding: .day, value: 7, to: monday), calendar: c) == nil,
+              "selection excludes the next Monday at the end of the displayed history")
         near(dashboard.current.knownLoad, basic.load.value!, "weekly load sums original usable scores without rescaling")
         check(dashboard.latest?.id == "pending" && dashboard.latestAnalysis == nil, "latest run stays pending rather than displaying an older analysis")
         check(dashboard.recentCount == 3 && dashboard.measuredCount == 1, "dashboard coverage only includes eligible current summaries")
@@ -408,11 +419,54 @@ import Foundation
         check(ratio(incompleteDay) == nil, "nonfinite load suppressed")
         let emptyDashboard = TrainingDashboard(summaries: [], records: [], timeline: [], now: now, calendar: c)
         check(emptyDashboard.current.count == 0 && emptyDashboard.latest == nil && emptyDashboard.loadRatio == nil, "empty dashboard has no fabricated state")
+        check(emptyDashboard.current.activityIDs.isEmpty && emptyDashboard.previous.activityIDs.isEmpty,
+              "empty weeks retain an empty drill-down rather than selecting records from another week")
         var dstCalendar = c; dstCalendar.timeZone = TimeZone(identifier: "America/New_York")!
         let dashboardDSTNow = dstCalendar.date(from: DateComponents(year: 2026, month: 11, day: 2, hour: 0))!
         let dstRun = AnalysisRunSummary(activity(id: "dst", start: dashboardDSTNow.addingTimeInterval(-1)))
         let dstDashboard = TrainingDashboard(summaries: [dstRun], records: [], timeline: [], now: dashboardDSTNow, calendar: dstCalendar)
         check(dstDashboard.previous.count == 1 && dstDashboard.current.count == 0, "DST weekend respects calendar week instead of fixed seconds")
+        check(dstDashboard.week(containing: dashboardDSTNow.addingTimeInterval(-1), calendar: dstCalendar)?.activityIDs == ["dst"],
+              "selected DST Sunday retains its record through a 25-hour day")
+        check(dstDashboard.week(containing: dashboardDSTNow, calendar: dstCalendar)?.activityIDs.isEmpty == true,
+              "selected DST Monday starts a distinct empty week")
+        // Fair week-to-date comparison keeps the same local weekday and clock, including year/DST boundaries.
+        func comparison(now comparisonNow: Date, calendar comparisonCalendar: Calendar, cutoff: Date) -> TrainingDashboard {
+            var local = comparisonCalendar; local.firstWeekday = 2
+            let thisMonday = local.dateInterval(of: .weekOfYear, for: comparisonNow)!.start
+            let previousMonday = local.date(byAdding: .day, value: -7, to: thisMonday)!
+            let runs = [
+                AnalysisRunSummary(activity(id: "before-previous-week", start: previousMonday.addingTimeInterval(-1), km: 100)),
+                AnalysisRunSummary(activity(id: "previous-week-start", start: previousMonday, km: 2)),
+                AnalysisRunSummary(activity(id: "previous-cutoff", start: cutoff, km: 3)),
+                AnalysisRunSummary(activity(id: "after-cutoff", start: cutoff.addingTimeInterval(1), km: 10)),
+                AnalysisRunSummary(activity(id: "this-instant", start: comparisonNow, km: 4)),
+                AnalysisRunSummary(activity(id: "future-instant", start: comparisonNow.addingTimeInterval(1), km: 100))
+            ]
+            return TrainingDashboard(summaries: runs, records: [], timeline: [], now: comparisonNow, calendar: local)
+        }
+        let januaryNow = c.date(from: DateComponents(year: 2026, month: 1, day: 1, hour: 12, minute: 15))!
+        let decemberCutoff = c.date(from: DateComponents(year: 2025, month: 12, day: 25, hour: 12, minute: 15))!
+        let yearComparison = comparison(now: januaryNow, calendar: sundayCalendar, cutoff: decemberCutoff)
+        check(yearComparison.previousComparableCount == 2, "week-to-date cutoff is inclusive across year boundary")
+        near(yearComparison.previousComparableKilometers, 5, "week-to-date excludes later previous-week runs")
+        near(yearComparison.previous.kilometers, 15, "full previous week retained independently")
+        check(yearComparison.week(containing: decemberCutoff, calendar: c)?.id == yearComparison.previous.id,
+              "a week spanning a year boundary resolves to the displayed historical week")
+        check(yearComparison.current.count == 1 && yearComparison.current.kilometers == 4, "week-to-date current excludes future summaries")
+        let mondayComparison = comparison(now: monday, calendar: sundayCalendar, cutoff: c.date(byAdding: .day, value: -7, to: monday)!)
+        check(mondayComparison.previousComparableCount == 2 && mondayComparison.previousComparableKilometers == 5,
+            "Monday midnight compares only the previous Monday boundary, not whole Sunday or week")
+        for (month, day, previousDay) in [(3, 9, 2), (11, 2, 26)] {
+            let localNow = dstCalendar.date(from: DateComponents(year: 2026, month: month, day: day, hour: 12, minute: 30))!
+            let localCutoff = dstCalendar.date(from: DateComponents(year: 2026, month: month == 11 ? 10 : month, day: previousDay, hour: 12, minute: 30))!
+            let dstComparison = comparison(now: localNow, calendar: dstCalendar, cutoff: localCutoff)
+            check(dstComparison.previousComparableCount == 2, "DST comparison preserves local noon cutoff for month \(month)")
+            near(dstComparison.previousComparableKilometers, 5, "DST cutoff does not shift by an elapsed hour")
+            check(abs(localNow.timeIntervalSince(localCutoff) - 7 * 86400) == 3600, "DST fixture crosses a changed UTC offset")
+        }
+        check(emptyDashboard.previousComparableCount == 0 && emptyDashboard.previousComparableKilometers == 0,
+            "empty comparison has no invented previous runs")
         print("PASS: \(checks) independent checks — published load/score anchors, boundaries, weighted support, pauses, joint sampling, signed drift, hills/intervals, calibration, day allocation, EWMA closed form, missing history, source/time-context baselines, future exclusion and persistence")
     }
 }

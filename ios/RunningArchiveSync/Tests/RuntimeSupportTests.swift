@@ -119,6 +119,65 @@ import Foundation
         }
         completed.cancel()
         check(result == 7 && stopped == 1, "successful completion is not cancelled or resumed twice")
-        print("PASS: \(checks) refresh scheduling and background file checks")
+        try await requestPoolChecks()
+        print("PASS: \(checks) refresh scheduling, shared reads and background file checks")
+    }
+
+    static func requestPoolChecks() async throws {
+        let pool = ArchiveRequestPool<String, Int>(), latch = TestLatch()
+        var reads = 0
+        let operation: @MainActor () async throws -> Int = {
+            reads += 1
+            await latch.wait()
+            return 42
+        }
+        let first = Task { try await pool.value(for: "run", operation: operation) }
+        await until { latch.waiting }
+        var secondStarted = false
+        let second = Task { secondStarted = true; return try await pool.value(for: "run", operation: operation) }
+        await until { secondStarted }
+        check(reads == 1, "detail and analysis share the same native read")
+        first.cancel()
+        do { _ = try await first.value; preconditionFailure("cancelled waiter returned") }
+        catch is CancellationError { check(reads == 1, "cancelling one waiter returns promptly without cancelling the shared read") }
+        latch.release()
+        let shared = try await second.value
+        check(shared == 42 && reads == 1, "remaining waiter receives the original result")
+
+        var started = false, stopped = false
+        let only = Task {
+            try await pool.value(for: "cancel") {
+                started = true
+                do { try await Task.sleep(for: .seconds(30)) }
+                catch { stopped = true; throw error }
+                return 1
+            }
+        }
+        await until { started }
+        only.cancel()
+        do { _ = try await only.value; preconditionFailure("cancelled sole waiter returned") }
+        catch is CancellationError {}
+        await until { stopped }
+        check(stopped, "last waiter cancellation stops the underlying native operation")
+        let recovered = try await pool.value(for: "cancel") { 7 }
+        check(recovered == 7, "a cancelled read never poisons the next request")
+
+        let oldLatch = TestLatch()
+        let old = Task { try await pool.value(for: "replace") { await oldLatch.wait(); return 1 } }
+        await until { oldLatch.waiting }
+        pool.cancelAll()
+        do { _ = try await old.value; preconditionFailure("invalidated waiter returned") }
+        catch is CancellationError { check(true, "invalidation releases all waiters") }
+        let fresh = try await pool.value(for: "replace") { 9 }
+        oldLatch.release()
+        check(fresh == 9, "a superseded read cannot replace the new request result")
+
+        enum Failure: Error { case expected }
+        do { _ = try await pool.value(for: "failed") { throw Failure.expected }; preconditionFailure("failure was swallowed") }
+        catch Failure.expected { check(true, "native failures reach every caller") }
+        let retry = try await pool.value(for: "failed") { 11 }
+        check(retry == 11, "failed operations may be retried immediately")
+        let independent = try await pool.value(for: "other-run") { 13 }
+        check(independent == 13, "different workout IDs keep independent requests")
     }
 }

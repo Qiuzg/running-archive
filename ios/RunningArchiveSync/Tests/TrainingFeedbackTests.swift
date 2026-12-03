@@ -147,14 +147,14 @@ final class FeedbackMockProtocol: URLProtocol {
         var input = AITrainingInput(task: "analyze_runs_and_generate_plan", time_zone: calendar.timeZone.identifier,
             today: "2026-10-22", plan_start: "2026-10-23", plan_end: "2026-10-29", profile: AITrainingProfile(),
             lookback_start: "2026-09-10", workouts: [], weeks: [], latest_details: [], references: [], data_notes: [], subjective_feedback: payload)
-        check(input.evidenceIDs.contains("feedback:a") && input.evidenceIDs.contains("feedback:b"), "feedback reference IDs allowed independently of objective metrics")
+        check(!input.evidenceIDs.contains("feedback:a") && !input.evidenceIDs.contains("feedback:b"), "retired feedback is never an allowed input reference")
         let hash = try input.fingerprint()
         var changed = input; changed.subjective_feedback?[1].post_run_fatigue = .mild
         let fatigueHash = try changed.fingerprint()
-        check(fatigueHash != hash, "fatigue-only update invalidates plan fingerprint")
+        check(fatigueHash == hash, "legacy fatigue changes no longer invalidate plan fingerprint")
         changed = input; changed.subjective_feedback = []
         let withdrawnHash = try changed.fingerprint()
-        check(withdrawnHash != hash, "withdrawal changes fingerprint even without a new run")
+        check(withdrawnHash == hash, "legacy sharing state no longer affects plan fingerprint")
         check(!TrainingFeedback.stale(snapshot: payload, activities: activities, journal: journal.data, now: now, calendar: calendar), "unchanged feedback does not continuously re-plan")
         var plan = AITrainingPlan(schema_version: 2, stage: "恢复安排", summary: "依据跑后反馈", run_review: "自述疲劳",
             sessions: (23...29).map { .rest(on: "2026-10-\($0)") }, adjustments: [], limitations: [])
@@ -183,31 +183,36 @@ final class FeedbackMockProtocol: URLProtocol {
         check(restoredRevision.feedbackContext == payload && restoredRevision.plan.feedback_review == plan.feedback_review, "plan history preserves exact used feedback and explanation")
         let configuration = URLSessionConfiguration.ephemeral; configuration.protocolClasses = [FeedbackMockProtocol.self]
         let service = DeepSeekTrainingService(session: URLSession(configuration: configuration))
+        var objectivePlan = oldPlan; objectivePlan.feedback_review = []
         var observed = false
         FeedbackMockProtocol.handler = { request in
             let sent = try Self.body(request), messages = sent["messages"] as! [[String: String]]
             let user = messages[1]["content"]!, system = messages[0]["content"]!
             let object = try JSONSerialization.jsonObject(with: Data(user.utf8)) as! [String: Any]
-            precondition((object["subjective_feedback"] as? [[String: Any]])?.count == 2)
+            precondition(object["subjective_feedback"] == nil)
             precondition(!user.contains("PRIVATE") && !user.contains("route changed") && object["current_plan"] == nil)
-            precondition(system.contains("不可把旧跑步的补填") && system.contains("feedback_review") && system.contains("不能改算 Edwards"))
+            precondition(system.contains("不读取或推测用户的跑后主观反馈") && system.contains("feedback_review 固定为空数组"))
             observed = true
-            let content = String(decoding: try JSONEncoder().encode(plan), as: UTF8.self)
+            let content = String(decoding: try JSONEncoder().encode(objectivePlan), as: UTF8.self)
             return try JSONSerialization.data(withJSONObject: ["choices": [["message": ["content": content], "finish_reason": "stop"]]])
         }
         let result = try await service.generate(input: input, configuration: AITrainingConfiguration(), key: "mock")
-        check(observed && result.feedback_review == plan.feedback_review, "real client sends authorized evidence and decodes traceable model response")
+        check(observed && result.feedback_review?.isEmpty == true, "real client strips even legacy authorized feedback and accepts objective response")
+        FeedbackMockProtocol.handler = { _ in
+            let content = String(decoding: try JSONEncoder().encode(plan), as: UTF8.self)
+            return try JSONSerialization.data(withJSONObject: ["choices": [["message": ["content": content], "finish_reason": "stop"]]])
+        }
+        do { _ = try await service.generate(input: input, configuration: AITrainingConfiguration(), key: "mock"); preconditionFailure("retired feedback evidence accepted in new response") }
+        catch { checks += 1 }
+        input.subjective_feedback = []
         FeedbackMockProtocol.handler = { _ in
             let content = String(decoding: try JSONEncoder().encode(oldPlan), as: UTF8.self)
             return try JSONSerialization.data(withJSONObject: ["choices": [["message": ["content": content], "finish_reason": "stop"]]])
         }
-        do { _ = try await service.generate(input: input, configuration: AITrainingConfiguration(), key: "mock"); preconditionFailure("model ignoring feedback accepted") }
-        catch { checks += 1 }
-        input.subjective_feedback = []
         _ = try await service.generate(input: input, configuration: AITrainingConfiguration(), key: "mock"); checks += 1
         value = journal.annotation(a.id); value.effort = nil; value.feeling = nil; value.fatigue = nil; value.note = ""; value.feedbackSharing = .localOnly
         check(journal.saveAnnotation(value, id: a.id, now: now), "clear feedback saves")
         check(!journal.annotation(a.id).hasFeedback && journal.annotation(a.id).feedbackRecordedAt == nil, "clearing removes subjective values without zero defaults")
-        print("PASS: \(checks) subjective feedback checks: legacy/privacy scopes, timestamp provenance, durable callbacks, missing/late/future reports, request fingerprints, evidence validation and mocked API round-trip")
+        print("PASS: \(checks) retired-feedback checks: legacy decoding/privacy/timestamps/persistence, historical evidence compatibility, no current input/fingerprint/evidence use, and objective-only mocked API round-trip")
     }
 }

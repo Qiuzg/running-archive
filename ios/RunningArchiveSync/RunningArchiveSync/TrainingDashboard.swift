@@ -8,12 +8,16 @@ struct TrainingDashboard {
         var count: Int
         var knownLoad: Double
         var measured: Int
+        var activityIDs: [String]
         var id: Date { start }
         var complete: Bool { measured == count }
     }
     var weeks: [Week]
     var current: Week { weeks.last! }
     var previous: Week { weeks[weeks.count - 2] }
+    /// Previous Monday through the same local weekday/time, rather than a full-week comparison.
+    var previousComparableKilometers: Double
+    var previousComparableCount: Int
     var loadDay: AnalysisLoadDay?
     var loadRatio: Double? {
         guard let day = loadDay, day.completeHistory, day.warmedUp,
@@ -26,6 +30,14 @@ struct TrainingDashboard {
     var aerobic: AnalysisTrend
     var measuredCount: Int
     var recentCount: Int
+
+    func week(containing date: Date?, calendar: Calendar) -> Week? {
+        guard let date else { return nil }
+        return weeks.first { week in
+            guard let end = calendar.date(byAdding: .day, value: 7, to: week.start) else { return false }
+            return date >= week.start && date < end
+        }
+    }
 
     init(summaries: [AnalysisRunSummary], records: [RunTrainingAnalysis], timeline: [AnalysisLoadDay], now: Date, calendar: Calendar) {
         var c = calendar
@@ -40,8 +52,16 @@ struct TrainingDashboard {
             let runs = past.filter { $0.date >= start && $0.date < end }
             let loads = runs.compactMap { byID[$0.id]?.load }.filter { $0.usable }
             return Week(start: start, kilometers: runs.reduce(0) { $0 + $1.kilometers }, count: runs.count,
-                        knownLoad: loads.reduce(0) { $0 + ($1.value ?? 0) }, measured: loads.count)
+                        knownLoad: loads.reduce(0) { $0 + ($1.value ?? 0) }, measured: loads.count,
+                        activityIDs: runs.sorted { $0.date == $1.date ? $0.id < $1.id : $0.date > $1.date }.map(\.id))
         }
+        // Calendar arithmetic retains the local clock across 23/25-hour DST days.
+        // If that clock time did not exist last week, Foundation resolves it within that day.
+        let previousStart = c.date(byAdding: .day, value: -7, to: week)!
+        let previousCutoff = c.date(byAdding: .day, value: -7, to: now)!
+        let comparable = past.filter { $0.date >= previousStart && $0.date <= previousCutoff && $0.date < week }
+        previousComparableKilometers = comparable.reduce(0) { $0 + $1.kilometers }
+        previousComparableCount = comparable.count
         loadDay = timeline.last { $0.date <= now }
         latest = past.max { $0.date < $1.date }
         latestAnalysis = latest.flatMap { byID[$0.id] }

@@ -49,6 +49,8 @@ struct ContentView: View {
         .preferredColorScheme(appearance.preferredColorScheme)
         .tint(RunTheme.accent)
         .task {
+            await RunningArchiveRuntime.shared.prepare()
+            RunningArchiveRuntime.shared.sync.setForeground(scenePhase == .active)
             await archiveStore.configureCache(modelContext)
             RunningArchiveRuntime.shared.startObserving()
             await RunningArchiveRuntime.shared.refresh(authorize: true)
@@ -56,6 +58,7 @@ struct ContentView: View {
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
+                RunningArchiveRuntime.shared.sync.setForeground(true)
                 Task {
                     await RunningArchiveRuntime.shared.refresh(authorize: false)
                     RunningArchiveRuntime.shared.sync.setForeground(scenePhase == .active)
@@ -228,7 +231,16 @@ struct HealthSyncView: View {
                     Toggle("自动上传新增跑步", isOn: Binding(get: { model.automaticEnabled }, set: { model.setAutomaticEnabled($0) }))
                     Text(model.configured ? "首次补传最近7天。之后离线积压的记录也会继续补传。" : "保存服务器地址和令牌后生效。")
                         .font(.caption).foregroundStyle(.secondary)
-                    Text("打开 App、回到前台或收到健康数据变化时检查。刚结束的跑步会等待2分钟；退出 App 后不保证上传，失败会在前台自动重试。")
+                    Text(model.automaticStatus)
+                        .font(.caption).foregroundStyle(.secondary)
+                    if model.pendingAutomaticCount > 0 {
+                        Text("待自动上传：\(model.pendingAutomaticCount) 条").font(.caption).foregroundStyle(.secondary)
+                    }
+                    if let date = model.nextAutomaticCheck {
+                        Text("下次检查：" + date.formatted(date: .omitted, time: .shortened))
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    Text("前台每分钟检查。刚结束的跑步等待2分钟后上传，失败会自动重试。")
                         .font(.caption).foregroundStyle(.secondary)
                     if let date = model.lastSuccess {
                         Text("最近成功：" + date.formatted(date: .abbreviated, time: .shortened)).font(.caption).foregroundStyle(.secondary)

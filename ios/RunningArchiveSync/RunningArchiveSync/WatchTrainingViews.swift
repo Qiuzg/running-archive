@@ -71,6 +71,7 @@ struct AITrainingSessionEditor: View {
     @Environment(\.dismiss) private var dismiss
     let original: AITrainingSession
     var onSaved: (String) -> Void
+    var saveDraft: ((AITrainingSession) throws -> Void)?
     @State private var date: Date
     @State private var kind: AITrainingKind
     @State private var intensity: String
@@ -80,9 +81,10 @@ struct AITrainingSessionEditor: View {
     @State private var confirmReset = false
     @State private var editMode: EditMode = .inactive
 
-    init(session: AITrainingSession, onSaved: @escaping (String) -> Void) {
+    init(session: AITrainingSession, saveDraft: ((AITrainingSession) throws -> Void)? = nil, onSaved: @escaping (String) -> Void) {
         original = session
         self.onSaved = onSaved
+        self.saveDraft = saveDraft
         _date = State(initialValue: AIDate.parse(session.date, calendar: AIDate.localCalendar) ?? .now)
         _kind = State(initialValue: session.kind)
         _intensity = State(initialValue: session.intensity)
@@ -90,16 +92,11 @@ struct AITrainingSessionEditor: View {
         _workout = State(initialValue: (try? session.resolvedWorkout()) ?? (try? RunWorkoutStructure.legacy(session)) ?? RunWorkoutStructure())
     }
 
-    private var dates: [Date] {
-        (training.current?.plan.sessions ?? []).compactMap { AIDate.parse($0.date, calendar: AIDate.localCalendar) }
-            .filter { $0 >= AIDate.localCalendar.startOfDay(for: .now) }.sorted()
-    }
-
     var body: some View {
         NavigationStack {
             Form {
                 Section {
-                    if let first = dates.first, let last = dates.last { DatePicker("训练日期", selection: $date, in: first...last, displayedComponents: .date) }
+                    if saveDraft == nil { DatePicker("训练日期", selection: $date, in: AIDate.localCalendar.startOfDay(for: .now)..., displayedComponents: .date) }
                     Picker("训练类型", selection: $kind) {
                         ForEach(AITrainingKind.allCases, id: \.self) { Text($0.title).tag($0) }
                     }
@@ -112,7 +109,7 @@ struct AITrainingSessionEditor: View {
                         TextField("强度说明", text: $intensity, axis: .vertical)
                     }
                 } footer: {
-                    Text("手动修改会保留，之后的 AI 新计划不会覆盖该日；可随时恢复 AI 安排。改期只能选择本期休息日。")
+                    Text(saveDraft == nil ? "手动修改会保留，之后的 AI 新计划不会覆盖该日。改期可选择尚未安排或休息的未来日期。" : "只编辑这份常练课程；已排入日历的课程独立保存，不随模板修改。")
                 }
                 if kind != .rest {
                     Section {
@@ -152,12 +149,12 @@ struct AITrainingSessionEditor: View {
                     }
                     Section("放松") { stepLink("放松", step: $workout.cooldown) }
                 }
-                if training.state.manualOverrides?.contains(where: { $0.session.date == original.date }) == true {
+                if saveDraft == nil, training.state.revisions.last?.plan.sessions.contains(where: { $0.date == original.date }) == true, training.state.manualOverrides?.contains(where: { $0.session.date == original.date }) == true {
                     Section { Button("恢复这一天的 AI 安排", role: .destructive) { confirmReset = true } }
                 }
                 if let error { Section { Text(error).foregroundStyle(.red) } }
             }
-            .navigationTitle("修改训练").navigationBarTitleDisplayMode(.inline)
+            .navigationTitle(saveDraft == nil ? "修改训练" : "编辑课程分段").navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
                 ToolbarItem(placement: .primaryAction) {
@@ -192,10 +189,169 @@ struct AITrainingSessionEditor: View {
             session.distance_km = nil; session.pace_seconds_per_km_min = nil; session.pace_seconds_per_km_max = nil
         } else { session.applyWorkout(workout) }
         do {
-            try training.editSession(originalDate: original.date, session: session)
+            if let saveDraft { try saveDraft(session) }
+            else { try training.editSession(originalDate: original.date, session: session) }
             onSaved(session.date)
             dismiss()
         } catch { self.error = error.localizedDescription }
+    }
+}
+
+struct TrainingScheduleAdjustmentView: View {
+    @EnvironmentObject private var training: AITrainingStore
+    @EnvironmentObject private var watch: WatchPlanSyncStore
+    @Environment(\.dismiss) private var dismiss
+    let mode: TrainingScheduleAdjustmentMode
+    @State private var first: Date
+    @State private var second: Date
+    @State private var preview: TrainingScheduleAdjustmentPreview?
+    @State private var replaceExisting = false
+    @State private var allowRaceOverride = false
+    @State private var error: String?
+
+    init(mode: TrainingScheduleAdjustmentMode, initialDate: Date = .now) {
+        self.mode = mode
+        let calendar = AIDate.localCalendar
+        let selected = mode == .swap ? max(calendar.startOfDay(for: initialDate), calendar.startOfDay(for: .now)) : initialDate
+        _first = State(initialValue: selected)
+        _second = State(initialValue: calendar.date(byAdding: .day, value: 1, to: selected)!)
+    }
+
+    var body: some View {
+        Form {
+            Section {
+                if mode == .swap {
+                    DatePicker("第一天", selection: $first, in: AIDate.localCalendar.startOfDay(for: .now)..., displayedComponents: .date)
+                    Text(course(on: first)).font(.subheadline).foregroundStyle(.secondary)
+                    DatePicker("第二天", selection: $second, in: AIDate.localCalendar.startOfDay(for: .now)..., displayedComponents: .date)
+                    Text(course(on: second)).font(.subheadline).foregroundStyle(.secondary)
+                } else {
+                    DatePicker("选择来源周", selection: $first, displayedComponents: .date)
+                    Text(weekRange(first)).font(.subheadline).foregroundStyle(.secondary)
+                }
+                Button("预览调整", action: makePreview)
+                    .accessibilityIdentifier("training.scheduleAdjustment.preview")
+            } footer: {
+                Text(mode == .swap ? "交换课程与休息安排；没有安排的一天换入后，原日期设为休息。" : "复制到紧接着的下一周，原周课程保留。只复制课程内容，不复制完成状态或实际跑步关联。")
+            }
+            if let error { Section { Text(error).font(.subheadline).foregroundStyle(.red) } }
+            if let preview {
+                Section("安排变化") {
+                    ForEach(preview.changes) { change in
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Text(change.date).font(.headline)
+                                Spacer()
+                                if change.raceDay { Text("涉及比赛").font(.caption).foregroundStyle(.orange) }
+                            }
+                            Text("原：" + description(change.before)).foregroundStyle(.secondary)
+                            Text("调整后：" + description(change.after))
+                            Text("来自 " + change.sourceDate).font(.caption).foregroundStyle(.secondary)
+                        }.font(.subheadline).padding(.vertical, 4)
+                    }
+                }
+                ForEach(preview.weeks) { week in
+                    Section(week.start + " — " + week.end) {
+                        LabeledContent("调整前", value: totals(week.before))
+                        LabeledContent("调整后", value: totals(week.after))
+                        if week.before.distanceCount < week.before.sessions || week.after.distanceCount < week.after.sessions {
+                            Text("距离只合计已明确距离的课程；按时间训练不会折算成公里。")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                if !preview.warnings.isEmpty {
+                    Section {
+                        ForEach(preview.warnings, id: \.self) { Text($0).font(.subheadline).foregroundStyle(.secondary) }
+                    }
+                }
+                if preview.replacesExisting || !preview.raceDays.isEmpty {
+                    Section("确认调整") {
+                        if preview.replacesExisting {
+                            Toggle("替换下周已有课程", isOn: $replaceExisting)
+                            Text(preview.changes.filter(\.replacesExisting).map(\.date).joined(separator: "、"))
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        if !preview.raceDays.isEmpty {
+                            Toggle("确认调整涉及比赛的课程", isOn: $allowRaceOverride)
+                            Text("目标赛事日期保持原设置，请核对上方安排。")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                Section("Apple Watch") {
+                    if preview.watchUpdateDays.isEmpty {
+                        Text("这些日期尚未进入待同步范围，进入范围后随下次同步更新手表。")
+                            .font(.subheadline).foregroundStyle(.secondary)
+                    } else {
+                        ForEach(preview.changes.filter { preview.watchUpdateDays.contains($0.date) }) { change in
+                            LabeledContent(change.date, value: change.after.kind == .rest ? "移除待跑课程" : description(change.after))
+                                .font(.subheadline)
+                        }
+                        Text(watch.hasConfigured && watch.automaticUpdates ? "保存后更新这些日期的待跑安排。" : "保存后可在“工具 → Apple Watch 同步”中手动更新这些安排。")
+                            .font(.caption).foregroundStyle(.secondary)
+                        if preview.watchUpdateDays.count < preview.changes.count {
+                            Text("其余日期进入待同步范围后随下次同步更新。")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+        }
+        .navigationTitle(mode.title).navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .confirmationAction) {
+                Button("保存调整", action: save).disabled(!canSave)
+                    .accessibilityIdentifier("training.scheduleAdjustment.save")
+            }
+        }
+        .onChange(of: first) { _, _ in clearPreview() }
+        .onChange(of: second) { _, _ in clearPreview() }
+    }
+
+    private var canSave: Bool {
+        guard let preview else { return false }
+        return (!preview.replacesExisting || replaceExisting) && (preview.raceDays.isEmpty || allowRaceOverride)
+    }
+    private func makePreview() {
+        clearPreview()
+        let operation: TrainingScheduleAdjustmentOperation = mode == .swap
+            ? .swap(first: AIDate.key(first, calendar: AIDate.localCalendar), second: AIDate.key(second, calendar: AIDate.localCalendar))
+            : .copyWeek(starting: AIDate.key(first, calendar: AIDate.localCalendar))
+        do { preview = try training.previewScheduleAdjustment(operation) }
+        catch { self.error = error.localizedDescription }
+    }
+    private func save() {
+        guard let preview, canSave else { return }
+        do {
+            try training.applyScheduleAdjustment(preview, replaceExisting: replaceExisting, allowRaceOverride: allowRaceOverride)
+            dismiss()
+        } catch {
+            clearPreview()
+            self.error = error.localizedDescription
+        }
+    }
+    private func clearPreview() {
+        preview = nil; replaceExisting = false; allowRaceOverride = false; error = nil
+    }
+    private func course(on date: Date) -> String {
+        let day = AIDate.key(date, calendar: AIDate.localCalendar)
+        return description(training.state.calendarSessions.first { $0.date == day })
+    }
+    private func description(_ session: AITrainingSession?) -> String {
+        guard let session else { return "未安排" }
+        return session.kind == .rest ? "休息" : session.kind.title + " · " + session.plannedDurationText
+    }
+    private func totals(_ totals: TrainingScheduleAdjustmentTotals) -> String {
+        var text = String(format: "%d 次 · %g 分钟", totals.sessions, totals.minutes)
+        if totals.distanceCount > 0 { text += String(format: " · %g km", totals.distanceKm) }
+        return text
+    }
+    private func weekRange(_ date: Date) -> String {
+        let calendar = AIDate.localCalendar
+        let start = calendar.date(byAdding: .day, value: 1 - AIDate.weekday(date, calendar: calendar), to: date)!
+        let end = calendar.date(byAdding: .day, value: 6, to: start)!
+        return AIDate.key(start, calendar: calendar) + " — " + AIDate.key(end, calendar: calendar) + "（周一至周日）"
     }
 }
 

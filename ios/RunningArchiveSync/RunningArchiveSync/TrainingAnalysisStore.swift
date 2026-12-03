@@ -33,8 +33,10 @@ final class TrainingAnalysisStore: ObservableObject {
     private var lastRecovery: Date?
     private var recoveryRequestID: UUID?
     private var readable = true
+    var requiresCacheRebuild: Bool { !readable }
     private var mutations = 0
     private var summarySignatures: [String: String] = [:]
+    private var excludedActivityIDs: Set<String> = []
     private var profileTask: Task<AnalysisHeartRateProfile, Never>?
     private var profileTaskID: UUID?
     private var needsRefreshPass = false
@@ -101,10 +103,16 @@ final class TrainingAnalysisStore: ObservableObject {
     }
     func updateSummaries(_ activities: [ArchiveActivity]) {
         let signatures = Dictionary(activities.map { ($0.id, TrainingAnalysisMath.signature($0)) }, uniquingKeysWith: { a, _ in a })
-        let eligible = activities.filter { $0.date <= .now }
+        let eligible = activities.filter { $0.date <= .now && !excludedActivityIDs.contains($0.id) }
         guard signatures != summarySignatures || Set(eligible.map(\.id)) != Set(summaries.map(\.id)) else { return }
         summarySignatures = signatures
         summaries = eligible.map(AnalysisRunSummary.init).sorted { $0.date < $1.date }
+    }
+    func setExcludedActivityIDs(_ ids: Set<String>, activities: [ArchiveActivity]) {
+        guard ids != excludedActivityIDs else { return }
+        excludedActivityIDs = ids
+        updateSummaries(activities)
+        invalidatePresentation()
     }
     func prepareHeartRateProfile(archive: ArchiveStore, authorize: Bool = false, force: Bool = false) async {
         await restore()
@@ -215,13 +223,14 @@ final class TrainingAnalysisStore: ObservableObject {
             self.isPreparing = false
             self.needsRefreshPass = false
             let cutoff = self.calendar.date(byAdding: .day, value: -rangeDays, to: self.calendar.startOfDay(for: .now))!
-            let candidates = archive.activities.filter { $0.date >= cutoff && $0.date <= .now }.sorted { $0.date > $1.date }
+            let candidates = archive.activities.filter { $0.date >= cutoff && $0.date <= .now && !self.excludedActivityIDs.contains($0.id) }.sorted { $0.date > $1.date }
             let now = Date.now
             let pending = candidates.filter { self.needsRead($0, now: now, force: force) }
             var failures = 0
             self.isWorking = !pending.isEmpty
             for (i, activity) in pending.enumerated() {
                 if Task.isCancelled || self.generation != token { return }
+                if self.excludedActivityIDs.contains(activity.id) { continue }
                 if UIApplication.shared.applicationState != .active { self.progress = "历史分析将在前台继续"; return }
                 self.progress = "更新训练数据 \(i + 1)/\(pending.count)"
                 guard let current = archive.activities.first(where: { $0.id == activity.id }) else { continue }
@@ -384,6 +393,7 @@ final class TrainingAnalysisStore: ObservableObject {
     }
 
     func context(activities: [ArchiveActivity], now: Date, recovery background: AIRecoveryContext? = nil) -> TrainingAnalysisContext {
+        let activities = activities.filter { !excludedActivityIDs.contains($0.id) }
         let c = calendar
         let reference = calibration.reference(at: now)
         let cutoff = c.date(byAdding: .day, value: -126, to: c.startOfDay(for: now))!

@@ -21,8 +21,20 @@ final class HealthKitService {
         var sample: HKQuantitySample? = nil
     }
 
+    private static let authorizationGate = HealthAuthorizationGate()
     private let store = HKHealthStore()
     private var workoutByID: [String: HKWorkout] = [:]
+    private let workoutLock = NSLock()
+
+    private func cachedWorkout(id: String) -> HKWorkout? {
+        workoutLock.lock(); defer { workoutLock.unlock() }
+        return workoutByID[id]
+    }
+    private func cacheWorkouts(_ values: [String: HKWorkout], replacing: Bool = false) {
+        workoutLock.lock(); defer { workoutLock.unlock() }
+        if replacing { workoutByID = values }
+        else { workoutByID.merge(values, uniquingKeysWith: { _, latest in latest }) }
+    }
 
     private func cancellableQuery<Value>(_ makeQuery: (ArchiveQueryContinuation<Value>) -> HKQuery) async throws -> Value {
         let state = ArchiveQueryContinuation<Value>(), store = store
@@ -50,6 +62,7 @@ final class HealthKitService {
         if includeHeartRateProfile, let type = HKObjectType.characteristicType(forIdentifier: .dateOfBirth) { readTypes.insert(type) }
         if let power = HKQuantityType.quantityType(forIdentifier: .runningPower) { readTypes.insert(power) }
         if let speed = HKQuantityType.quantityType(forIdentifier: .runningSpeed) { readTypes.insert(speed) }
+        if let distance = HKQuantityType.quantityType(forIdentifier: .distanceWalkingRunning) { readTypes.insert(distance) }
         if let energy = HKQuantityType.quantityType(forIdentifier: .activeEnergyBurned) { readTypes.insert(energy) }
         if let steps = HKQuantityType.quantityType(forIdentifier: .stepCount) { readTypes.insert(steps) }
         if includeExportMetrics {
@@ -64,7 +77,10 @@ final class HealthKitService {
             }
             if let sleep = HKObjectType.categoryType(forIdentifier: .sleepAnalysis) { readTypes.insert(sleep) }
         }
-        try await store.requestAuthorization(toShare: [], read: readTypes)
+        let store = store, requestedTypes = readTypes
+        try await Self.authorizationGate.run {
+            try await store.requestAuthorization(toShare: [], read: requestedTypes)
+        }
     }
 
     func heartRateProfile(now: Date = .now, calendar: Calendar = .current) async -> AnalysisHeartRateProfile {
@@ -116,15 +132,16 @@ final class HealthKitService {
 
     func runningWorkoutPreviews(limit: Int = HKObjectQueryNoLimit) async throws -> [WorkoutPreview] {
         let workouts = try await runningWorkouts(limit: limit)
-        workoutByID.removeAll(keepingCapacity: true)
+        var lookup: [String: HKWorkout] = [:]
         var uniqueWorkouts: [HKWorkout] = []
         var seenIDs = Set<String>()
         for workout in workouts {
             let id = workoutID(workout)
             guard seenIDs.insert(id).inserted else { continue }
-            workoutByID[id] = workout
+            lookup[id] = workout
             uniqueWorkouts.append(workout)
         }
+        cacheWorkouts(lookup, replacing: limit == HKObjectQueryNoLimit)
         let heartType = try heartRateType
         let heartUnit = HKUnit.count().unitDivided(by: .minute())
         let powerType = HKQuantityType.quantityType(forIdentifier: .runningPower)
@@ -262,7 +279,7 @@ final class HealthKitService {
         catch { issues["gps"] = error.localizedDescription }
         try Task.checkCancellation()
         return ExportWorkout(uuid: workout.uuid.uuidString, start: workout.startDate, end: workout.endDate,
-            distanceKm: workout.totalDistance?.doubleValue(for: .meterUnit(with: .kilo)), duration: workout.duration,
+            distanceKm: nativeWorkoutDistanceKm(workout), duration: workout.duration,
             heartRate: heart?.averageQuantity()?.doubleValue(for: heartUnit),
             maxHeartRate: heart?.maximumQuantity()?.doubleValue(for: heartUnit),
             power: statistics(.runningPower)?.averageQuantity()?.doubleValue(for: .watt()),
@@ -278,6 +295,24 @@ final class HealthKitService {
             oscillation: statistics(.runningVerticalOscillation)?.averageQuantity()?.doubleValue(for: .meterUnit(with: .centi)),
             elevationLoss: (workout.metadata?[HKMetadataKeyElevationDescended] as? HKQuantity)?.doubleValue(for: .meter()),
             steps: steps, pauses: exportPauses(workout), readIssues: issues, appleHeartRateZones: recordedAppleZones(workout))
+    }
+
+    /// Distance quantities are increments over their original intervals, linked to this workout.
+    func distanceSamples(forWorkoutID id: String) async throws -> [ExportRawSample] {
+        guard let workout = try await workout(forID: id),
+              let type = HKQuantityType.quantityType(forIdentifier: .distanceWalkingRunning) else { return [] }
+        let values = try await quantitySeriesPoints(type: type, workout: workout, forExport: true, associatedOnly: true)
+        return values.map { point in
+            let sample = point.sample
+            let bundle = sample?.sourceRevision.source.bundleIdentifier ?? ""
+            let sameDevice = sample?.device?.localIdentifier != nil && sample?.device?.localIdentifier == workout.device?.localIdentifier
+            return ExportRawSample(metric: "walking_running_distance", start: point.dateInterval.start,
+                end: point.dateInterval.end, value: point.quantity.doubleValue(for: .meter()), unit: "m",
+                source: sample?.sourceRevision.source.name ?? "未知来源", sourceBundle: bundle,
+                device: [sample?.device?.manufacturer, sample?.device?.model, sample?.device?.name].compactMap { $0 }.joined(separator: " / "),
+                deviceKey: sample?.device?.localIdentifier ?? "", sourcePriority: sameDevice ? 2 : (bundle == workout.sourceRevision.source.bundleIdentifier ? 1 : 0),
+                sourceVersion: (sample?.sourceRevision.version ?? "") + ":" + (sample?.metadata?[HKMetadataKeyAlgorithmVersion].map(String.init(describing:)) ?? ""))
+        }
     }
 
     func exportReferences(start: Date, end: Date) async throws -> ExportReferenceData {
@@ -470,6 +505,7 @@ final class HealthKitService {
                 let start = max(0, event.dateInterval.start.timeIntervalSince(workout.startDate))
                 let end = max(start, event.dateInterval.end.timeIntervalSince(workout.startDate))
                 let eventType = event.type == .lap ? "lap" : "segment"
+                let lapMeters = (event.metadata?[HKMetadataKeyLapLength] as? HKQuantity)?.doubleValue(for: .meter())
                 return WorkoutIntervalPayload(
                     index: offset + 1,
                     kind: "event",
@@ -477,7 +513,7 @@ final class HealthKitService {
                     startElapsedSeconds: start,
                     endElapsedSeconds: end,
                     durationSeconds: max(0, event.dateInterval.duration),
-                    distanceKm: nil,
+                    distanceKm: lapMeters.flatMap { $0.isFinite && $0 > 0 ? $0 / 1000 : nil },
                     paceSecondsPerKm: nil,
                     avgHeartRate: nil,
                     maxHeartRate: nil,
@@ -507,10 +543,10 @@ final class HealthKitService {
     }
 
     private func workout(forID id: String) async throws -> HKWorkout? {
-        if let cached = workoutByID[id] { return cached }
+        if let cached = cachedWorkout(id: id) { return cached }
         guard let found = try await runningWorkouts(limit: HKObjectQueryNoLimit)
             .first(where: { workoutID($0) == id }) else { return nil }
-        workoutByID[id] = found
+        cacheWorkouts([id: found])
         return found
     }
 
@@ -551,13 +587,14 @@ final class HealthKitService {
         return all.sorted { $0.timestamp < $1.timestamp }
     }
 
-    private func quantitySeriesPoints(type: HKQuantityType, workout: HKWorkout, forExport: Bool = false) async throws -> [QuantitySeriesPoint] {
+    private func quantitySeriesPoints(type: HKQuantityType, workout: HKWorkout, forExport: Bool = false, associatedOnly: Bool = false) async throws -> [QuantitySeriesPoint] {
         try await cancellableQuery { continuation in
             var collected: [QuantitySeriesPoint] = []
             var resumed = false
             let query = HKQuantitySeriesSampleQuery(
                 quantityType: type,
-                predicate: forExport ? HKQuery.predicateForSamples(withStart: workout.startDate, end: workout.endDate, options: []) : samplePredicate(for: workout)
+                predicate: associatedOnly ? HKQuery.predicateForObjects(from: workout)
+                    : (forExport ? HKQuery.predicateForSamples(withStart: workout.startDate, end: workout.endDate, options: []) : samplePredicate(for: workout))
             ) { _, quantity, interval, sample, done, error in
                 if resumed { return }
                 if let error {
@@ -648,7 +685,13 @@ final class HealthKitService {
     }
 
     private func workoutDistanceKm(_ workout: HKWorkout) -> Double {
-        workout.totalDistance?.doubleValue(for: .meterUnit(with: .kilo)) ?? 0
+        nativeWorkoutDistanceKm(workout) ?? 0
+    }
+
+    private func nativeWorkoutDistanceKm(_ workout: HKWorkout) -> Double? {
+        let type = HKQuantityType.quantityType(forIdentifier: .distanceWalkingRunning)
+        return type.flatMap { workout.statistics(for: $0)?.sumQuantity()?.doubleValue(for: .meterUnit(with: .kilo)) }
+            ?? workout.totalDistance?.doubleValue(for: .meterUnit(with: .kilo))
     }
 
     private func workoutID(_ workout: HKWorkout) -> String {
@@ -668,5 +711,41 @@ final class HealthKitService {
     private static func isNoData(_ error: Error) -> Bool {
         let value = error as NSError
         return value.domain == HKErrorDomain && value.code == HKError.Code.errorNoData.rawValue
+    }
+}
+
+
+/// Keep the complete system request in the lane, even if its original caller goes away.
+private actor HealthAuthorizationGate {
+    private var tail: Task<Void, Error>?
+
+    func run(_ operation: @escaping @Sendable () async throws -> Void) async throws {
+        try Task.checkCancellation()
+        let previous = tail, ticket = HealthAuthorizationTicket()
+        let request = Task {
+            if let previous { _ = try? await previous.value }
+            try ticket.begin()
+            try await operation()
+        }
+        tail = request
+        try await withTaskCancellationHandler {
+            try await request.value
+            try Task.checkCancellation()
+        } onCancel: { ticket.cancel() }
+    }
+}
+
+/// Cancellation skips a queued request without cancelling an already visible system sheet.
+private final class HealthAuthorizationTicket: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+
+    func begin() throws {
+        lock.lock(); defer { lock.unlock() }
+        if cancelled { throw CancellationError() }
+    }
+    func cancel() {
+        lock.lock(); defer { lock.unlock() }
+        cancelled = true
     }
 }

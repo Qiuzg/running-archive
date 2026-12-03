@@ -12,9 +12,20 @@ struct WorkoutMetricPresentation: Codable {
     var coverage: [ExportMetric: Double]
     var elevationGain: Double?
     var energy: Double?
+    var kilometerSplits: ActivityKilometerSplits?
+    var deviceIntervals: [WorkoutIntervalPayload]?
+    var elapsedSeconds: Double?
+
+    var isCurrentPresentation: Bool {
+        guard kilometerSplits?.isCurrent == true, let elapsedSeconds, elapsedSeconds.isFinite, elapsedSeconds >= 0 else { return false }
+        return (kilometerSplits?.intervals ?? []).allSatisfy { $0.endElapsedSeconds <= elapsedSeconds + 0.000001 }
+    }
 
     init(workout: ExportWorkout) {
         let analysis = ExportObjectiveAnalysis(workout: workout)
+        elapsedSeconds = analysis.elapsed
+        kilometerSplits = ActivityKilometerSplits(workout: workout, analysis: analysis)
+        deviceIntervals = workout.intervals
         var lines: [ExportMetric: [WorkoutMetricPoint]] = [:]
         var averages: [ExportMetric: Double] = [:], coverage: [ExportMetric: Double] = [:]
         for metric in ExportMetric.allCases {

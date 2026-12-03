@@ -9,7 +9,7 @@ struct MonthlyReviewView: View {
     @State private var editingGoal = false
     @AppStorage("monthlyDistanceGoals") private var goalsJSON = "{}"
 
-    private var report: MonthlyReport { MonthlyReport(month: month, activities: store.activities) }
+    private var report: MonthlyReport { MonthlyReport(month: month, activities: store.statisticsActivities) }
     private var goals: [String: Double] { (try? JSONDecoder().decode([String: Double].self, from: Data(goalsJSON.utf8))) ?? [:] }
     private var goal: Double { goals[report.key] ?? 0 }
 
@@ -325,6 +325,7 @@ private struct MonthlyGoalEditor: View {
 struct MonthlyPoster: View {
     let report: MonthlyReport
     var dark = false
+    var content = PeriodShareContent.standard
     private var ink: Color { dark ? Color(red: 0.93, green: 0.95, blue: 0.93) : Color(red: 0.08, green: 0.15, blue: 0.17) }
     private var paper: Color { dark ? Color(red: 0.045, green: 0.09, blue: 0.105) : Color(red: 0.975, green: 0.967, blue: 0.945) }
     private var accent: Color { Color(red: 0.94, green: 0.34, blue: 0.22) }
@@ -342,6 +343,7 @@ struct MonthlyPoster: View {
                     .font(.system(size: 13, weight: .medium).monospacedDigit()).opacity(0.6)
             }
             .padding(.bottom, 34)
+            if content.summary {
             HStack(alignment: .top) {
                 VStack(alignment: .leading, spacing: 12) {
                     Text("\(report.monthNumber) 月，跑过的日子")
@@ -361,6 +363,10 @@ struct MonthlyPoster: View {
                 }.padding(.top, 9)
             }
             .padding(.bottom, 28)
+            } else {
+                Text("\(report.monthNumber) 月，跑过的日子").font(.system(size: 29, weight: .medium)).padding(.bottom, 28)
+            }
+            if content.trend {
             Rectangle().fill(ink.opacity(0.14)).frame(height: 1)
             HStack {
                 Text("每日跑量").font(.system(size: 16, weight: .medium))
@@ -376,6 +382,8 @@ struct MonthlyPoster: View {
                 Text(report.isCurrent ? "本月截至今日" : "同日多次跑步按公里数合计")
                     .font(.system(size: 11))
             }.opacity(0.48).padding(.top, 10).padding(.bottom, 30)
+            }
+            if content.metrics {
             HStack(alignment: .top, spacing: 20) {
                 posterMetric("累计用时", report.durationText)
                 posterMetric("平均配速", report.paceText, unit: "/km")
@@ -383,16 +391,40 @@ struct MonthlyPoster: View {
             }
             .padding(.top, 24)
             .overlay(alignment: .top) { Rectangle().fill(ink.opacity(0.14)).frame(height: 1) }
-            Spacer(minLength: 20)
+            }
+            if content.details { dailyDetails.padding(.top, 24) }
+            if content == .standard { Spacer(minLength: 20) }
+            else { Color.clear.frame(height: 24) }
             HStack(alignment: .lastTextBaseline) {
                 Text("MONTHLY JOURNAL").font(.system(size: 10, weight: .medium)).tracking(2)
                 Spacer()
                 Text(report.title).font(.system(size: 11))
             }.opacity(0.45)
         }
-        .padding(44).frame(width: 720, height: 960)
+        .padding(44).frame(width: 720, height: content == .standard ? 960 : nil)
         .foregroundStyle(ink).background(paper)
         .environment(\.colorScheme, dark ? .dark : .light)
+    }
+
+    private var dailyDetails: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Rectangle().fill(ink.opacity(0.14)).frame(height: 1)
+            Text("每日明细").font(.system(size: 16, weight: .medium)).padding(.top, 8)
+            HStack {
+                Text("日期").frame(width: 80, alignment: .leading)
+                Text("次数").frame(width: 70, alignment: .trailing)
+                Text("用时").frame(maxWidth: .infinity, alignment: .trailing)
+                Text("距离 / km").frame(width: 120, alignment: .trailing)
+            }.font(.system(size: 12)).opacity(0.5)
+            ForEach(report.days.filter { !$0.activities.isEmpty }) { day in
+                HStack {
+                    Text("\(day.number) 日").frame(width: 80, alignment: .leading)
+                    Text("\(day.activities.count)").frame(width: 70, alignment: .trailing)
+                    Text(periodShareDuration(day.activities)).frame(maxWidth: .infinity, alignment: .trailing)
+                    Text(String(format: "%.1f", day.distance)).frame(width: 120, alignment: .trailing)
+                }.font(.system(size: 15).monospacedDigit()).padding(.vertical, 3)
+            }
+        }
     }
 
     private var dailyBars: some View {
@@ -449,6 +481,7 @@ private struct MonthlyShareView: View {
     @Environment(\.dismiss) private var dismiss
     let report: MonthlyReport
     @State private var dark = false
+    @State private var content = PeriodShareContent.standard
     @State private var image: UIImage?
     @State private var share = false
     @State private var saving = false
@@ -458,16 +491,17 @@ private struct MonthlyShareView: View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 20) {
-                    Picker("配色", selection: $dark) {
+                    Picker("配色", selection: Binding(get: { dark }, set: { image = nil; dark = $0 })) {
                         Text("暖白").tag(false)
                         Text("深绿").tag(true)
                     }.pickerStyle(.segmented)
+                    PeriodShareContentPicker(content: Binding(get: { content }, set: { image = nil; content = $0 }), period: .month)
                     if let image {
                         Image(uiImage: image).resizable().scaledToFit()
                             .clipShape(RoundedRectangle(cornerRadius: 16))
                             .shadow(color: .black.opacity(0.1), radius: 15, y: 5)
                     } else { ProgressView().frame(height: 300) }
-                    Text("3:4 月度海报 · 1080 × 1440 · 适合朋友圈、小红书与聊天")
+                    Text(content == .standard ? "3:4 月度海报 · 1080 × 1440" : "按所选内容调整海报高度 · 宽度 1080 像素")
                         .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
                     HStack(spacing: 12) {
                         Button { saveImage() } label: {
@@ -481,11 +515,11 @@ private struct MonthlyShareView: View {
             }
             .background(RunTheme.page).navigationTitle("分享月度手记").navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } } }
-            .task(id: dark) {
+            .task(id: PeriodShareRenderKey(dark: dark, content: content)) {
                 image = nil
                 await Task.yield()
                 guard !Task.isCancelled else { return }
-                let renderer = ImageRenderer(content: MonthlyPoster(report: report, dark: dark))
+                let renderer = ImageRenderer(content: MonthlyPoster(report: report, dark: dark, content: content))
                 renderer.scale = 1.5
                 image = renderer.uiImage
                 if image == nil { message = "图片生成失败，请重新打开月报后重试。" }
