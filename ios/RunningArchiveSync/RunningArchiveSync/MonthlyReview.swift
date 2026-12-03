@@ -1,5 +1,4 @@
 import SwiftUI
-import Photos
 
 struct MonthlyReviewView: View {
     @EnvironmentObject private var store: ArchiveStore
@@ -62,7 +61,19 @@ struct MonthlyReviewView: View {
                     .accessibilityLabel("分享月报").disabled(data.activities.isEmpty)
             }
         }
-        .sheet(isPresented: $sharing) { MonthlyShareView(report: data) }
+        .sheet(isPresented: $sharing) {
+            PeriodShareSheet(
+                title: "分享月度手记",
+                alertTitle: "月度手记",
+                period: .month,
+                saveSuccess: "月报已保存到相册",
+                caption: { content in
+                    content == .standard ? "3:4 月度海报 · 1080 × 1440" : "按所选内容调整海报高度 · 宽度 1080 像素"
+                }
+            ) { dark, content in
+                MonthlyPoster(report: data, dark: dark, content: content)
+            }
+        }
         .sheet(isPresented: $editingGoal) {
             MonthlyGoalEditor(title: data.title, initial: goal) { value in
                 var updated = goals
@@ -326,9 +337,10 @@ struct MonthlyPoster: View {
     let report: MonthlyReport
     var dark = false
     var content = PeriodShareContent.standard
-    private var ink: Color { dark ? Color(red: 0.93, green: 0.95, blue: 0.93) : Color(red: 0.08, green: 0.15, blue: 0.17) }
-    private var paper: Color { dark ? Color(red: 0.045, green: 0.09, blue: 0.105) : Color(red: 0.975, green: 0.967, blue: 0.945) }
-    private var accent: Color { Color(red: 0.94, green: 0.34, blue: 0.22) }
+    private var theme: SharePosterTheme { SharePosterTheme(dark: dark) }
+    private var ink: Color { theme.ink }
+    private var paper: Color { theme.paper }
+    private var accent: Color { theme.accent }
     private var longestDay: MonthlyReport.Day? { report.days.max { $0.distance < $1.distance } }
 
     var body: some View {
@@ -367,7 +379,7 @@ struct MonthlyPoster: View {
                 Text("\(report.monthNumber) 月，跑过的日子").font(.system(size: 29, weight: .medium)).padding(.bottom, 28)
             }
             if content.trend {
-            Rectangle().fill(ink.opacity(0.14)).frame(height: 1)
+            Rectangle().fill(theme.divider).frame(height: 1)
             HStack {
                 Text("每日跑量").font(.system(size: 16, weight: .medium))
                 Text("/ km").font(.system(size: 12)).opacity(0.5)
@@ -390,7 +402,7 @@ struct MonthlyPoster: View {
                 posterMetric("最长单日", String(format: "%.1f", longestDay?.distance ?? 0), unit: "km")
             }
             .padding(.top, 24)
-            .overlay(alignment: .top) { Rectangle().fill(ink.opacity(0.14)).frame(height: 1) }
+            .overlay(alignment: .top) { Rectangle().fill(theme.divider).frame(height: 1) }
             }
             if content.details { dailyDetails.padding(.top, 24) }
             if content == .standard { Spacer(minLength: 20) }
@@ -408,7 +420,7 @@ struct MonthlyPoster: View {
 
     private var dailyDetails: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Rectangle().fill(ink.opacity(0.14)).frame(height: 1)
+            Rectangle().fill(theme.divider).frame(height: 1)
             Text("每日明细").font(.system(size: 16, weight: .medium)).padding(.top, 8)
             HStack {
                 Text("日期").frame(width: 80, alignment: .leading)
@@ -449,7 +461,7 @@ struct MonthlyPoster: View {
                     let h = day.distance / ceiling * plot.height
                     let rect = CGRect(x: x - width / 2, y: plot.maxY - h, width: width, height: h)
                     let peak = abs(day.distance - maxValue) < 0.001
-                    context.fill(Path(roundedRect: rect, cornerRadius: 2.5), with: .color(peak ? accent : Color(red: 0.29, green: 0.57, blue: 0.55)))
+                    context.fill(Path(roundedRect: rect, cornerRadius: 2.5), with: .color(peak ? accent : theme.bar))
                     let value = String(format: "%.1f", day.distance)
                     let labelWidth = Double(value.count) * 6.2
                     var center = CGPoint(x: x, y: rect.minY - 11)
@@ -474,76 +486,5 @@ struct MonthlyPoster: View {
                 if !unit.isEmpty { Text(unit).font(.system(size: 12)).opacity(0.55) }
             }
         }.frame(maxWidth: .infinity, alignment: .leading)
-    }
-}
-
-private struct MonthlyShareView: View {
-    @Environment(\.dismiss) private var dismiss
-    let report: MonthlyReport
-    @State private var dark = false
-    @State private var content = PeriodShareContent.standard
-    @State private var image: UIImage?
-    @State private var share = false
-    @State private var saving = false
-    @State private var message: String?
-
-    var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(spacing: 20) {
-                    Picker("配色", selection: Binding(get: { dark }, set: { image = nil; dark = $0 })) {
-                        Text("暖白").tag(false)
-                        Text("深绿").tag(true)
-                    }.pickerStyle(.segmented)
-                    PeriodShareContentPicker(content: Binding(get: { content }, set: { image = nil; content = $0 }), period: .month)
-                    if let image {
-                        Image(uiImage: image).resizable().scaledToFit()
-                            .clipShape(RoundedRectangle(cornerRadius: 16))
-                            .shadow(color: .black.opacity(0.1), radius: 15, y: 5)
-                    } else { ProgressView().frame(height: 300) }
-                    Text(content == .standard ? "3:4 月度海报 · 1080 × 1440" : "按所选内容调整海报高度 · 宽度 1080 像素")
-                        .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
-                    HStack(spacing: 12) {
-                        Button { saveImage() } label: {
-                            Label(saving ? "保存中" : "保存相册", systemImage: "square.and.arrow.down").frame(maxWidth: .infinity)
-                        }.buttonStyle(.bordered).disabled(image == nil || saving)
-                        Button { share = true } label: {
-                            Label("分享", systemImage: "square.and.arrow.up").frame(maxWidth: .infinity)
-                        }.buttonStyle(.borderedProminent).tint(RunTheme.accent).disabled(image == nil)
-                    }
-                }.padding(20)
-            }
-            .background(RunTheme.page).navigationTitle("分享月度手记").navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } } }
-            .task(id: PeriodShareRenderKey(dark: dark, content: content)) {
-                image = nil
-                await Task.yield()
-                guard !Task.isCancelled else { return }
-                let renderer = ImageRenderer(content: MonthlyPoster(report: report, dark: dark, content: content))
-                renderer.scale = 1.5
-                image = renderer.uiImage
-                if image == nil { message = "图片生成失败，请重新打开月报后重试。" }
-            }
-            .sheet(isPresented: $share) { if let image { ShareSheet(items: [image]) } }
-            .alert("月度手记", isPresented: Binding(get: { message != nil }, set: { if !$0 { message = nil } })) {
-                Button("好") { message = nil }
-            } message: { Text(message ?? "") }
-        }
-    }
-
-    private func saveImage() {
-        guard let image else { return }
-        saving = true
-        Task { @MainActor in
-            defer { saving = false }
-            let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
-            guard status == .authorized || status == .limited else {
-                message = "请在系统设置中允许添加照片，然后重试。"; return
-            }
-            do {
-                try await PHPhotoLibrary.shared().performChanges { PHAssetChangeRequest.creationRequestForAsset(from: image) }
-                message = "月报已保存到相册"
-            } catch { message = "保存失败：\(error.localizedDescription)" }
-        }
     }
 }

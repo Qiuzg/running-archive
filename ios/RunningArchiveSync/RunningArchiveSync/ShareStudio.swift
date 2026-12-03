@@ -29,6 +29,31 @@ enum ShareMapProvider: String, CaseIterable, Identifiable {
     var id: Self { self }
 }
 
+/// One palette for the single, monthly and yearly posters. Keep the warm paper,
+/// deep-green ink and coral accent aligned instead of duplicating RGB values.
+struct SharePosterTheme {
+    let dark: Bool
+    var paper: Color {
+        dark ? Color(red: 0.045, green: 0.09, blue: 0.105) : Color(red: 0.975, green: 0.967, blue: 0.945)
+    }
+    var ink: Color {
+        dark ? Color(red: 0.93, green: 0.95, blue: 0.93) : Color(red: 0.08, green: 0.15, blue: 0.17)
+    }
+    var accent: Color { Color(red: 0.94, green: 0.34, blue: 0.22) }
+    var bar: Color { Color(red: 0.29, green: 0.57, blue: 0.55) }
+    var divider: Color { ink.opacity(0.14) }
+}
+
+struct SharePalettePicker: View {
+    @Binding var dark: Bool
+    var body: some View {
+        Picker("配色", selection: $dark) {
+            Text("暖白").tag(false)
+            Text("深绿").tag(true)
+        }.pickerStyle(.segmented)
+    }
+}
+
 struct ShareStudioView: View {
     @EnvironmentObject private var store: ArchiveStore
     @EnvironmentObject private var navigation: ArchiveNavigationStore
@@ -361,11 +386,21 @@ struct ShareStudioView: View {
             }
             }
             if let errorMessage {
-                Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
-                    .font(.footnote.weight(.semibold))
-                    .foregroundStyle(.orange)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 4)
+                HStack(alignment: .firstTextBaseline, spacing: 10) {
+                    Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(.orange)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if renderedImage == nil, selectedRoute != nil, !isRendering {
+                        Button("重试") {
+                            renderRequested = true
+                            renderToken &+= 1
+                        }
+                        .font(.footnote.weight(.bold))
+                        .foregroundStyle(RunTheme.accent)
+                    }
+                }
+                .padding(.horizontal, 4)
             }
             if let noticeMessage {
                 Label(noticeMessage, systemImage: "checkmark.circle.fill")
@@ -398,15 +433,8 @@ struct ShareStudioView: View {
     private func saveToPhotos() {
         guard let renderedImage else { return }
         Task { @MainActor in
-            let authorization = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
-            guard authorization == .authorized || authorization == .limited else {
-                errorMessage = "没有相册写入权限，请在系统设置中允许访问照片"
-                return
-            }
             do {
-                try await PHPhotoLibrary.shared().performChanges {
-                    PHAssetChangeRequest.creationRequestForAsset(from: renderedImage)
-                }
+                try await SharePhotoSaver.save(renderedImage)
                 noticeMessage = "图片已保存到系统相册"
             } catch {
                 errorMessage = "保存到相册失败：\(error.localizedDescription)"
@@ -529,9 +557,10 @@ private struct ShareCardView: View {
     let metrics: [RunShareMetricValue]
     private var mapSize: CGSize { layout.mapSize(metricCount: metrics.count) }
 
-    private var background: Color { dark ? Color(red: 0.045, green: 0.09, blue: 0.105) : Color(red: 0.975, green: 0.967, blue: 0.945) }
-    private var foreground: Color { dark ? Color(red: 0.94, green: 0.96, blue: 0.94) : Color(red: 0.08, green: 0.15, blue: 0.17) }
-    private var accent: Color { Color(red: 0.94, green: 0.34, blue: 0.22) }
+    private var theme: SharePosterTheme { SharePosterTheme(dark: dark) }
+    private var background: Color { theme.paper }
+    private var foreground: Color { theme.ink }
+    private var accent: Color { theme.accent }
     private var displayTitle: String {
         let value = title.trimmingCharacters(in: .whitespacesAndNewlines)
         return value.isEmpty ? "户外跑步" : value
@@ -756,7 +785,9 @@ enum ShareImageGenerator {
         }
         let missingJobs = tileJobs.filter { tileCache.object(forKey: $0.key as NSString) == nil }
         let payloads = await loadTiles(missingJobs)
-        guard payloads.count == missingJobs.count else { throw LocalArchiveError.mapRenderFailed }
+        guard payloads.count == missingJobs.count else {
+            throw LocalArchiveError.mapTilesIncomplete(max(0, missingJobs.count - payloads.count))
+        }
         var decodedTileCount = 0
         for payload in payloads {
             guard let image = UIImage(data: payload.data) else { continue }
@@ -928,6 +959,21 @@ enum ShareImageGenerator {
     }
 
     private static func loadTiles(_ jobs: [(key: String, x: Int, y: Int, url: URL)]) async -> [TilePayload] {
+        guard !jobs.isEmpty else { return [] }
+        var payloads = await fetchTilePayloads(jobs)
+        guard !Task.isCancelled else { return payloads }
+        let received = Set(payloads.map(\.key))
+        let missing = jobs.filter { !received.contains($0.key) }
+        guard !missing.isEmpty else { return payloads }
+        // One short retry absorbs transient CDN failures. A real outage still
+        // fails explicitly instead of drawing a partial basemap.
+        try? await Task.sleep(for: .milliseconds(300))
+        guard !Task.isCancelled else { return payloads }
+        payloads.append(contentsOf: await fetchTilePayloads(missing))
+        return payloads
+    }
+
+    private static func fetchTilePayloads(_ jobs: [(key: String, x: Int, y: Int, url: URL)]) async -> [TilePayload] {
         await withTaskGroup(of: TilePayload?.self) { group in
             for job in jobs {
                 group.addTask {
@@ -955,6 +1001,27 @@ enum ShareImageGenerator {
         let context = CIContext()
         guard let image = context.createCGImage(output, from: output.extent) else { return nil }
         return UIImage(cgImage: image)
+    }
+}
+
+enum SharePhotoError: LocalizedError {
+    case denied
+    var errorDescription: String? {
+        "没有相册写入权限，请在系统设置中允许访问照片"
+    }
+}
+
+/// Shared album write path for single, monthly and yearly posters.
+@MainActor
+enum SharePhotoSaver {
+    static func save(_ image: UIImage) async throws {
+        let authorization = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+        guard authorization == .authorized || authorization == .limited else {
+            throw SharePhotoError.denied
+        }
+        try await PHPhotoLibrary.shared().performChanges {
+            PHAssetChangeRequest.creationRequestForAsset(from: image)
+        }
     }
 }
 

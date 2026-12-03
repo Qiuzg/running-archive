@@ -1,5 +1,4 @@
 import Charts
-import Photos
 import SwiftUI
 
 enum ArchiveShareScope: String, CaseIterable {
@@ -94,9 +93,10 @@ struct YearlyPoster: View {
     let report: YearlyReport
     let dark: Bool
     var content = PeriodShareContent.standard
-    private var ink: Color { dark ? Color(red: 0.93, green: 0.95, blue: 0.93) : Color(red: 0.08, green: 0.15, blue: 0.17) }
-    private var paper: Color { dark ? Color(red: 0.045, green: 0.09, blue: 0.105) : Color(red: 0.975, green: 0.967, blue: 0.945) }
-    private var accent: Color { Color(red: 0.94, green: 0.34, blue: 0.22) }
+    private var theme: SharePosterTheme { SharePosterTheme(dark: dark) }
+    private var ink: Color { theme.ink }
+    private var paper: Color { theme.paper }
+    private var accent: Color { theme.accent }
     private var peak: MonthlyReport? { report.months.filter { $0.distance > 0 }.max { $0.distance < $1.distance } }
 
     var body: some View {
@@ -131,7 +131,7 @@ struct YearlyPoster: View {
                 Text("\(String(report.year)) 年跑步手记").font(.system(size: 43, weight: .medium)).padding(.bottom, 42)
             }
             if content.trend {
-            Rectangle().fill(ink.opacity(0.14)).frame(height: 1)
+            Rectangle().fill(theme.divider).frame(height: 1)
             HStack {
                 Text("每月跑量").font(.system(size: 24, weight: .medium))
                 Text("/ km").font(.system(size: 18)).opacity(0.5)
@@ -155,7 +155,7 @@ struct YearlyPoster: View {
                 posterMetric("最长单次", report.longest.map { String(format: "%.2f", $0.distanceKm) } ?? "—", unit: "km")
             }
             .padding(.top, 36)
-            .overlay(alignment: .top) { Rectangle().fill(ink.opacity(0.14)).frame(height: 1) }
+            .overlay(alignment: .top) { Rectangle().fill(theme.divider).frame(height: 1) }
             }
             if content.details { monthlyDetails.padding(.top, 36) }
             if content == .standard { Spacer(minLength: 30) }
@@ -173,7 +173,7 @@ struct YearlyPoster: View {
 
     private var monthlyDetails: some View {
         VStack(alignment: .leading, spacing: 18) {
-            Rectangle().fill(ink.opacity(0.14)).frame(height: 1)
+            Rectangle().fill(theme.divider).frame(height: 1)
             Text("月份明细").font(.system(size: 24, weight: .medium)).padding(.top, 12)
             HStack {
                 Text("月份").frame(width: 110, alignment: .leading)
@@ -212,7 +212,7 @@ struct YearlyPoster: View {
             for month in report.months {
                 let x = plot.minX + (Double(month.monthNumber) - 0.5) * slot
                 let future = month.start > report.cutoff
-                let color = month.distance == maximum && maximum > 0 ? accent : Color(red: 0.29, green: 0.57, blue: 0.55)
+                let color = month.distance == maximum && maximum > 0 ? accent : theme.bar
                 if month.distance > 0 {
                     let height = month.distance / ceiling * plot.height
                     let rect = CGRect(x: x - 15, y: plot.maxY - height, width: 30, height: height)
@@ -241,69 +241,108 @@ struct YearlyPoster: View {
     }
 }
 
-struct YearlyShareView: View {
+/// Shared shell for the auto-rendered monthly and yearly posters.
+struct PeriodShareSheet<Poster: View>: View {
     @Environment(\.dismiss) private var dismiss
-    let report: YearlyReport
+    let title: String
+    let alertTitle: String
+    let period: PeriodShareContentPicker.Period
+    let saveSuccess: String
+    let caption: (PeriodShareContent) -> String
+    let poster: (Bool, PeriodShareContent) -> Poster
+
     @State private var dark = false
     @State private var content = PeriodShareContent.standard
     @State private var image: UIImage?
-    @State private var showingShare = false
+    @State private var sharing = false
     @State private var saving = false
     @State private var message: String?
+
+    init(title: String, alertTitle: String, period: PeriodShareContentPicker.Period,
+         saveSuccess: String, caption: @escaping (PeriodShareContent) -> String,
+         poster: @escaping (Bool, PeriodShareContent) -> Poster) {
+        self.title = title
+        self.alertTitle = alertTitle
+        self.period = period
+        self.saveSuccess = saveSuccess
+        self.caption = caption
+        self.poster = poster
+    }
 
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 20) {
-                    Picker("配色", selection: Binding(get: { dark }, set: { image = nil; dark = $0 })) { Text("暖白").tag(false); Text("深绿").tag(true) }.pickerStyle(.segmented)
-                    PeriodShareContentPicker(content: Binding(get: { content }, set: { image = nil; content = $0 }), period: .year)
+                    SharePalettePicker(dark: Binding(get: { dark }, set: { image = nil; dark = $0 }))
+                    PeriodShareContentPicker(content: Binding(get: { content }, set: { image = nil; content = $0 }), period: period)
                     if let image {
-                        Image(uiImage: image).resizable().scaledToFit().clipShape(RoundedRectangle(cornerRadius: 16))
+                        Image(uiImage: image).resizable().scaledToFit()
+                            .clipShape(RoundedRectangle(cornerRadius: 16))
+                            .shadow(color: .black.opacity(0.1), radius: 15, y: 5)
                     } else { ProgressView().frame(height: 300) }
-                    Text((content == .standard ? "3:4 年度海报" : "按所选内容调整海报高度") + " · " + report.cutoffText).font(.caption).foregroundStyle(.secondary)
-                    HStack {
-                        Button {
-                            guard let image else { return }
-                            saving = true
-                            Task {
-                                defer { saving = false }
-                                do { try await saveReportImage(image); message = "年度海报已保存到相册。" }
-                                catch { message = error.localizedDescription }
-                            }
-                        } label: { Label("保存相册", systemImage: "square.and.arrow.down").frame(maxWidth: .infinity) }
-                            .buttonStyle(.bordered).disabled(image == nil || saving)
-                        Button { showingShare = true } label: { Label("分享", systemImage: "square.and.arrow.up").frame(maxWidth: .infinity) }
-                            .buttonStyle(.borderedProminent).disabled(image == nil)
+                    Text(caption(content))
+                        .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                    HStack(spacing: 12) {
+                        Button { save() } label: {
+                            Label(saving ? "保存中" : "保存相册", systemImage: "square.and.arrow.down")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered).disabled(image == nil || saving)
+                        Button { sharing = true } label: {
+                            Label("分享", systemImage: "square.and.arrow.up").frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent).tint(RunTheme.accent).disabled(image == nil)
                     }
                 }.padding(20)
-            }.background(RunTheme.page).navigationTitle("分享年度数据").navigationBarTitleDisplayMode(.inline)
-                .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } } }
-                .task(id: PeriodShareRenderKey(dark: dark, content: content)) {
-                    image = nil
-                    await Task.yield()
-                    guard !Task.isCancelled else { return }
-                    let renderer = ImageRenderer(content: YearlyPoster(report: report, dark: dark, content: content))
-                    renderer.scale = 1.5
-                    image = renderer.uiImage
-                    if image == nil { message = "图片生成失败，请重试。" }
-                }
-                .sheet(isPresented: $showingShare) { if let image { ShareSheet(items: [image]) } }
-                .alert("年度分享", isPresented: Binding(get: { message != nil }, set: { if !$0 { message = nil } })) {
-                    Button("好") { message = nil }
-                } message: { Text(message ?? "") }
+            }
+            .background(RunTheme.page).navigationTitle(title).navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } } }
+            .task(id: PeriodShareRenderKey(dark: dark, content: content)) {
+                image = nil
+                await Task.yield()
+                guard !Task.isCancelled else { return }
+                let renderer = ImageRenderer(content: poster(dark, content))
+                renderer.scale = 1.5
+                image = renderer.uiImage
+                if image == nil { message = "海报生成失败，请重试。" }
+            }
+            .sheet(isPresented: $sharing) { if let image { ShareSheet(items: [image]) } }
+            .alert(alertTitle, isPresented: Binding(get: { message != nil }, set: { if !$0 { message = nil } })) {
+                Button("好") { message = nil }
+            } message: { Text(message ?? "") }
+        }
+    }
+
+    private func save() {
+        guard let image else { return }
+        saving = true
+        Task { @MainActor in
+            defer { saving = false }
+            do {
+                try await SharePhotoSaver.save(image)
+                message = saveSuccess
+            } catch { message = "保存失败：\(error.localizedDescription)" }
         }
     }
 }
 
-@MainActor
-private func saveReportImage(_ image: UIImage) async throws {
-    let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
-    guard status == .authorized || status == .limited else {
-        throw AITrainingError.invalid("请在系统设置中允许添加照片，然后重试。")
-    }
-    try await PHPhotoLibrary.shared().performChanges { PHAssetChangeRequest.creationRequestForAsset(from: image) }
-}
+struct YearlyShareView: View {
+    let report: YearlyReport
 
+    var body: some View {
+        PeriodShareSheet(
+            title: "分享年度数据",
+            alertTitle: "年度分享",
+            period: .year,
+            saveSuccess: "年度海报已保存到相册。",
+            caption: { content in
+                (content == .standard ? "3:4 年度海报" : "按所选内容调整海报高度") + " · " + report.cutoffText
+            }
+        ) { dark, content in
+            YearlyPoster(report: report, dark: dark, content: content)
+        }
+    }
+}
 
 struct PeriodShareRenderKey: Hashable {
     let dark: Bool
@@ -315,7 +354,7 @@ struct PeriodShareContentPicker: View {
     @Binding var content: PeriodShareContent
     let period: Period
     var body: some View {
-        DisclosureGroup("显示内容") {
+        DisclosureGroup {
             VStack(alignment: .leading, spacing: 14) {
                 option("跑量、次数与活跃天数", key: \.summary)
                 option(period == .month ? "每日跑量图" : "每月跑量图", key: \.trend)
@@ -325,6 +364,12 @@ struct PeriodShareContentPicker: View {
                     .font(.caption).foregroundStyle(.secondary)
                 Button("恢复默认内容") { content = .standard }.font(.caption)
             }.padding(.top, 14)
+        } label: {
+            HStack {
+                Text("显示内容")
+                Spacer()
+                Text("\(content.enabledCount) / 4 项").font(.caption).foregroundStyle(.secondary)
+            }
         }.padding(16).background(RunTheme.panel, in: RoundedRectangle(cornerRadius: 16))
     }
     private func option(_ title: String, key: WritableKeyPath<PeriodShareContent, Bool>) -> some View {

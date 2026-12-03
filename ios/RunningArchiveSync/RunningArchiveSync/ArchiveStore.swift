@@ -6,6 +6,7 @@ enum LocalArchiveError: LocalizedError {
     case workoutUnavailable
     case imageRenderFailed
     case mapRenderFailed
+    case mapTilesIncomplete(Int)
     case routeUnavailable
     case cartoConfigurationMissing
 
@@ -14,6 +15,7 @@ enum LocalArchiveError: LocalizedError {
         case .workoutUnavailable: return "无法从 Apple Health 读取这条跑步"
         case .imageRenderFailed: return "分享图片生成失败"
         case .mapRenderFailed: return "地图未完整加载，请检查网络或切换地图源后重试"
+        case .mapTilesIncomplete(let count): return "地图有 \(count) 张瓦片未加载，未生成不完整图片；请重试或切换地图源"
         case .routeUnavailable: return "这条跑步没有可用的路线，无法生成路线分享图"
         case .cartoConfigurationMissing: return "Leaflet 的 CARTO API Key 未配置，无法生成正确的地图风格"
         }
