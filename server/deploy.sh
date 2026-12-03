@@ -108,6 +108,28 @@ if [ -n "$ECS_HOST" ]; then
         sudo systemctl enable running-archive
         sudo systemctl restart running-archive
 
+        # A running process alone does not prove that all sync models shipped.
+        # Check the live request schema after restart, not just files on disk.
+        ./venv/bin/python3 - <<'PY'
+import json
+import time
+from urllib.request import urlopen
+
+for attempt in range(15):
+    try:
+        with urlopen("http://127.0.0.1:8000/openapi.json", timeout=3) as response:
+            schema = json.load(response)
+        fields = schema["components"]["schemas"]["AppleWorkoutSync"]["properties"]
+        if "intervals" not in fields:
+            raise RuntimeError("Live sync schema is missing intervals")
+        break
+    except Exception:
+        if attempt == 14:
+            raise
+        time.sleep(1)
+print("Live sync schema verified")
+PY
+
         # Keep daily atlas snapshots independent from local/stale build data.
         sudo cp server/systemd/running-archive-atlas.* /etc/systemd/system/
         sudo systemctl daemon-reload

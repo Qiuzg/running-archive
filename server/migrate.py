@@ -7,7 +7,6 @@ Run from the project root:
 import json
 import os
 import re
-import sqlite3
 import sys
 from datetime import date
 from pathlib import Path
@@ -20,6 +19,7 @@ from sqlalchemy.orm import sessionmaker
 
 from server.database import DB_PATH, Base
 from server.models import Route, Race, RunRecord, CityBoundary, Profile
+from server.schema_upgrade import ensure_compatible_schema
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
@@ -73,27 +73,6 @@ def make_session_factory(db_path: Path):
 def remove_sqlite_sidecars(db_path: Path):
     for suffix in ("-journal", "-wal", "-shm"):
         db_path.with_name(db_path.name + suffix).unlink(missing_ok=True)
-
-
-def ensure_compatible_schema(db_path: Path):
-    """Add new nullable columns before reading records from an older DB.
-
-    ``create_all`` does not alter existing SQLite tables. Adding the column
-    first lets ``read_synced_records`` use the current ORM model without
-    dropping HealthKit records during the rebuild migration.
-    """
-    if not db_path.exists():
-        return
-    connection = sqlite3.connect(db_path)
-    try:
-        route_columns = {
-            row[1] for row in connection.execute("PRAGMA table_info(routes)")
-        }
-        if route_columns and "intervals" not in route_columns:
-            connection.execute("ALTER TABLE routes ADD COLUMN intervals JSON")
-            connection.commit()
-    finally:
-        connection.close()
 
 
 def read_synced_records(session_factory):

@@ -5,9 +5,11 @@ from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.staticfiles import StaticFiles
 
 from .database import engine, Base, DB_PATH
+from .schema_upgrade import ensure_compatible_schema
 from .routers import routes, races, runs, stats, cities, admin, config, apple_sync
 
-# Create tables on startup if they don't exist
+# create_all only creates missing tables; it cannot upgrade existing columns.
+ensure_compatible_schema(DB_PATH)
 Base.metadata.create_all(bind=engine)
 
 app = FastAPI(
