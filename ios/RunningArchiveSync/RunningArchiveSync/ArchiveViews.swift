@@ -1176,6 +1176,7 @@ struct ActivityDetailView: View {
     @State private var heroCaptionHeight: CGFloat = 150
     @State private var errorMessage: String?
     @State private var extraMetrics: WorkoutMetricPresentation?
+    @State private var chartSnapshot: ActivityChartSnapshot?
     @State private var extraError: String?
     @State private var detailsLoading = true
     @State private var reloadGeneration = 0
@@ -1206,7 +1207,7 @@ struct ActivityDetailView: View {
                     case .process:
                         VStack(spacing: 0) {
                             Color.clear.frame(height: 1).id("activity.processAnchor")
-                            ActivityCharts(series: route?.timeSeries, auxiliary: extraMetrics, activity: displayActivity,
+                            ActivityCharts(snapshot: chartSnapshot, auxiliary: extraMetrics, activity: displayActivity,
                                            isLoading: detailsLoading, selection: chartSelection)
                                 .nativeCard()
                         }
@@ -1267,7 +1268,9 @@ struct ActivityDetailView: View {
         }
         .onAppear { navigation.presentedDetailIDs.insert(presentationID) }
         .onDisappear { navigation.presentedDetailIDs.remove(presentationID) }
-        .onChange(of: activity.id) { _, _ in chartSelection.clear(); chartScrollRequest = nil }
+        .onChange(of: activity.id) { _, _ in
+            chartSelection.clear(); chartScrollRequest = nil; chartSnapshot = nil
+        }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button { showingFullMap = true } label: { Image(systemName: "map") }
@@ -1312,6 +1315,7 @@ struct ActivityDetailView: View {
             guard !Task.isCancelled, detailRequestID == requestID else { return }
             if let saved = cached.0 { route = saved; routeCoordinates = saved.mapCoordinates }
             extraMetrics = cached.1
+            chartSnapshot = ActivityChartBuilder.make(series: cached.0?.timeSeries, auxiliary: cached.1, activity: displayActivity)
             chartSelection.reconcile(cached.1?.kilometerSplits?.intervals)
         }
         defer { if detailRequestID == requestID { detailsLoading = false } }
@@ -1321,6 +1325,7 @@ struct ActivityDetailView: View {
             route = presentation.0
             routeCoordinates = presentation.0.mapCoordinates
             extraMetrics = presentation.1
+            chartSnapshot = ActivityChartBuilder.make(series: presentation.0.timeSeries, auxiliary: presentation.1, activity: displayActivity)
             chartSelection.reconcile(presentation.1.kilometerSplits?.intervals)
         } catch is CancellationError {} catch {
             guard detailRequestID == requestID else { return }

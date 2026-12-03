@@ -9,9 +9,7 @@ struct TrainingAnalysisHome: View {
     @State private var showingLoadEvidence = false
     @AppStorage("trainingOverview.showWeek") private var showWeek = true
     @AppStorage("trainingOverview.showLoad") private var showLoad = true
-    private var dashboard: TrainingDashboard {
-        TrainingDashboard(summaries: analytics.summaries, records: values, timeline: analytics.loadTimeline(now: .now), now: .now, calendar: analytics.calendar)
-    }
+    private var dashboard: TrainingDashboard { analytics.dashboard(now: .now) }
     private var values: [RunTrainingAnalysis] { analytics.validRecords }
     private var loadInsight: AnalysisInsight {
         let days = analytics.loadTimeline(now: .now)
@@ -212,8 +210,7 @@ struct TrainingWeekHistoryView: View {
     @State private var selectedWeek: Date?
 
     var body: some View {
-        let data = TrainingDashboard(summaries: analytics.summaries, records: analytics.validRecords,
-                                     timeline: analytics.loadTimeline(now: .now), now: .now, calendar: analytics.calendar)
+        let data = analytics.dashboard(now: .now)
         let week = data.week(containing: selectedWeek, calendar: analytics.calendar) ?? data.current
         let index = data.weeks.firstIndex { $0.id == week.id } ?? data.weeks.count - 1
         let ids = Set(week.activityIDs)

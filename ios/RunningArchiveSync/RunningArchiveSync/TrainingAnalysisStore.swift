@@ -52,7 +52,9 @@ final class TrainingAnalysisStore: ObservableObject {
     private var saveRevision = 0
     private var revision = 0
     private var presentation: (revision: Int, day: Date, zone: String, asOf: Date, nextBoundary: Date?, values: [RunTrainingAnalysis], timeline: [AnalysisLoadDay]?)?
+    private var dashboardCache: (revision: Int, day: Date, zone: String, minute: Int, value: TrainingDashboard)?
     private(set) var timelineBuildCount = 0
+    private(set) var dashboardBuildCount = 0
 
     var calendar: Calendar {
         var c = Calendar(identifier: .gregorian); c.timeZone = .current; c.firstWeekday = 2; c.minimumDaysInFirstWeek = 4
@@ -83,7 +85,7 @@ final class TrainingAnalysisStore: ObservableObject {
         restored = true; restoreTask = nil
         if mutations > 0 { flush() }
     }
-    private func invalidatePresentation() { revision &+= 1; presentation = nil }
+    private func invalidatePresentation() { revision &+= 1; presentation = nil; dashboardCache = nil }
     private func presentationValues(now: Date) -> [RunTrainingAnalysis] {
         let c = calendar, day = calendar.startOfDay(for: now)
         if let saved = presentation, saved.revision == revision, saved.day == day, saved.zone == c.timeZone.identifier,
@@ -390,6 +392,21 @@ final class TrainingAnalysisStore: ObservableObject {
         timelineBuildCount += 1
         presentation?.timeline = timeline
         return timeline
+    }
+
+    /// Reuse the derived eight-week dashboard within a minute and across view updates.
+    func dashboard(now: Date) -> TrainingDashboard {
+        let c = calendar, day = c.startOfDay(for: now), zone = c.timeZone.identifier
+        let minute = Int(now.timeIntervalSince1970 / 60)
+        if let cached = dashboardCache, cached.revision == revision, cached.day == day,
+           cached.zone == zone, cached.minute == minute {
+            return cached.value
+        }
+        let value = TrainingDashboard(summaries: summaries, records: presentationValues(now: now),
+            timeline: loadTimeline(now: now), now: now, calendar: c)
+        dashboardBuildCount += 1
+        dashboardCache = (revision, day, zone, minute, value)
+        return value
     }
 
     func context(activities: [ArchiveActivity], now: Date, recovery background: AIRecoveryContext? = nil) -> TrainingAnalysisContext {

@@ -148,6 +148,13 @@ import Foundation
         cold.updateSummaries(archive.activities)
         _ = cold.loadTimeline(now: cacheTime.addingTimeInterval(0.02))
         check(cold.timelineBuildCount == afterFirst, "unchanged summary refresh preserves timeline")
+        let dashboardBuilds = cold.dashboardBuildCount
+        _ = cold.dashboard(now: cacheTime)
+        _ = cold.dashboard(now: cacheTime.addingTimeInterval(0.01))
+        check(cold.dashboardBuildCount == dashboardBuilds + 1, "repeated dashboard reads reuse the same minute")
+        cold.updateSummaries(archive.activities)
+        _ = cold.dashboard(now: cacheTime.addingTimeInterval(0.02))
+        check(cold.dashboardBuildCount == dashboardBuilds + 1, "unchanged summary refresh preserves the dashboard")
         let tomorrow = cold.calendar.date(byAdding: .day, value: 1, to: cacheTime)!
         let nextDay = cold.loadTimeline(now: tomorrow)
         let exactNextDay = TrainingAnalysisMath.loadTimeline(cold.summaries, analyses: cold.validRecords, now: tomorrow, calendar: cold.calendar)
@@ -158,6 +165,9 @@ import Foundation
         cold.updateSummaries(archive.activities)
         _ = cold.loadTimeline(now: .now)
         check(cold.timelineBuildCount > beforeEdit && cold.record(id: "first") == nil, "edited summary invalidates cached presentation and its result")
+        let dashboardBeforeEdit = cold.dashboardBuildCount
+        _ = cold.dashboard(now: .now)
+        check(cold.dashboardBuildCount == dashboardBeforeEdit + 1, "edited summary invalidates the dashboard cache")
 
         let exportsBeforePause = archive.exports
         cold.stop()

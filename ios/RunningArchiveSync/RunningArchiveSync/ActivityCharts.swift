@@ -42,14 +42,14 @@ final class ActivityChartSelectionStore: ObservableObject {
     }
 }
 
-private struct ChartPoint: Identifiable {
+struct ChartPoint: Identifiable {
     var id: Int
     var seconds: Double
     var value: Double
     var segment = 0
 }
 
-private enum ActivityMetric: String, CaseIterable, Identifiable {
+enum ActivityMetric: String, CaseIterable, Identifiable {
     case pace = "配速", heart = "心率", power = "功率", cadence = "步频", elevation = "海拔"
     var id: Self { self }
     var unit: String {
@@ -89,7 +89,7 @@ private enum ActivityMetric: String, CaseIterable, Identifiable {
 
 /// The original chart projection: statistics precede display-only downsampling.
 /// Preprocessing stays in initialization; shared selection never rebuilds these datasets.
-private struct ActivityTrendData {
+struct ActivityTrendData {
     var points: [ChartPoint]
     var mean: Double
     var minimum: Double
@@ -123,20 +123,15 @@ private struct ActivityTrendData {
     }
 }
 
-struct ActivityCharts: View {
-    @ObservedObject private var selection: ActivityChartSelectionStore
-    private let dataSets: [ActivityMetric: ActivityTrendData]
-    private let displayTimeRange: ClosedRange<Double>
-    private let activity: ArchiveActivity?
-    private let auxiliary: WorkoutMetricPresentation?
-    private let isLoading: Bool
+struct ActivityChartSnapshot {
+    let dataSets: [ActivityMetric: ActivityTrendData]
+    let displayTimeRange: ClosedRange<Double>
+}
 
-    init(series: ArchiveTimeSeries?, auxiliary: WorkoutMetricPresentation? = nil, activity: ArchiveActivity? = nil,
-         isLoading: Bool = false, selection: ActivityChartSelectionStore? = nil) {
-        _selection = ObservedObject(wrappedValue: selection ?? ActivityChartSelectionStore())
-        self.isLoading = isLoading
-        self.activity = activity
-        self.auxiliary = auxiliary
+/// Preprocess once when detail data arrives, not on every tab switch or body update.
+enum ActivityChartBuilder {
+    static func make(series: ArchiveTimeSeries?, auxiliary: WorkoutMetricPresentation?,
+                     activity: ArchiveActivity?) -> ActivityChartSnapshot {
         var result: [ActivityMetric: ActivityTrendData] = [:]
         for metric in ActivityMetric.allCases {
             let points: [ChartPoint]
@@ -144,17 +139,58 @@ struct ActivityCharts: View {
                 points = (auxiliary?.series[metric == .power ? .power : .steps] ?? []).enumerated().map {
                     ChartPoint(id: $0.offset, seconds: $0.element.seconds, value: $0.element.value)
                 }
-            } else { points = series.map { Self.points(for: metric, series: $0) } ?? [] }
+            } else {
+                points = series.map { chartPoints(for: metric, series: $0) } ?? []
+            }
             if points.count > 1 { result[metric] = ActivityTrendData(points, metric: metric) }
         }
-        dataSets = result
-        displayTimeRange = ActivityChartTimeline.displayRange(
+        let displayTimeRange = ActivityChartTimeline.displayRange(
             seriesElapsed: series?.elapsed ?? [],
             dataEnds: result.values.map { $0.timeRange.upperBound },
             workoutElapsed: activity.flatMap { $0.workoutEndDate?.timeIntervalSince($0.date) },
             presentationElapsed: auxiliary?.elapsedSeconds
         )
+        return ActivityChartSnapshot(dataSets: result, displayTimeRange: displayTimeRange)
     }
+
+    private static func chartPoints(for metric: ActivityMetric, series: ArchiveTimeSeries) -> [ChartPoint] {
+        switch metric {
+        case .pace: return paired(series.pace, elapsed: series.elapsed).filter { (2...30).contains($0.value) }
+        case .elevation: return paired(series.elevation.map(Optional.some), elapsed: series.elapsed)
+        case .heart:
+            guard series.heartRateElapsed != nil || series.heartRate.count == series.elapsed.count else { return [] }
+            let times = series.heartRateElapsed ?? series.elapsed
+            return paired(series.heartRate.map(Optional.some), elapsed: times).filter { $0.value > 0 }
+        case .power, .cadence: return []
+        }
+    }
+
+    private static func paired(_ values: [Double?], elapsed: [Double]) -> [ChartPoint] {
+        values.enumerated().compactMap { index, value in
+            guard let value, index < elapsed.count, value.isFinite, elapsed[index].isFinite else { return nil }
+            return ChartPoint(id: index, seconds: elapsed[index], value: value)
+        }
+    }
+}
+
+struct ActivityCharts: View {
+    @ObservedObject private var selection: ActivityChartSelectionStore
+    private let snapshot: ActivityChartSnapshot?
+    private let activity: ArchiveActivity?
+    private let auxiliary: WorkoutMetricPresentation?
+    private let isLoading: Bool
+
+    init(snapshot: ActivityChartSnapshot?, auxiliary: WorkoutMetricPresentation? = nil, activity: ArchiveActivity? = nil,
+         isLoading: Bool = false, selection: ActivityChartSelectionStore? = nil) {
+        _selection = ObservedObject(wrappedValue: selection ?? ActivityChartSelectionStore())
+        self.isLoading = isLoading
+        self.activity = activity
+        self.auxiliary = auxiliary
+        self.snapshot = snapshot
+    }
+
+    private var dataSets: [ActivityMetric: ActivityTrendData] { snapshot?.dataSets ?? [:] }
+    private var displayTimeRange: ClosedRange<Double> { snapshot?.displayTimeRange ?? 0...1 }
 
     var body: some View {
         LazyVStack(alignment: .leading, spacing: 0) {
@@ -163,13 +199,14 @@ struct ActivityCharts: View {
                 HStack(spacing: 8) {
                     ProgressView()
                     Text("正在读取过程数据…").font(.caption).foregroundStyle(.secondary)
-                }.padding(.bottom, 10)
-            }
-            ForEach(ActivityMetric.allCases) { metric in
-                ActivityMetricChart(metric: metric, data: dataSets[metric], displayTimeRange: displayTimeRange,
-                                    summary: summaryValue(metric), isLoading: isLoading, selection: selection)
-                    .padding(.vertical, 12)
-                if metric != ActivityMetric.allCases.last { Divider() }
+                }.padding(.vertical, 12)
+            } else {
+                ForEach(ActivityMetric.allCases) { metric in
+                    ActivityMetricChart(metric: metric, data: dataSets[metric], displayTimeRange: displayTimeRange,
+                                        summary: summaryValue(metric), isLoading: isLoading, selection: selection)
+                        .padding(.vertical, 12)
+                    if metric != ActivityMetric.allCases.last { Divider() }
+                }
             }
         }
         .accessibilityIdentifier("activity.stackedCharts")
@@ -219,23 +256,6 @@ struct ActivityCharts: View {
         }
     }
 
-    private static func points(for metric: ActivityMetric, series: ArchiveTimeSeries) -> [ChartPoint] {
-        switch metric {
-        case .pace: return paired(series.pace, elapsed: series.elapsed).filter { (2...30).contains($0.value) }
-        case .elevation: return paired(series.elevation.map(Optional.some), elapsed: series.elapsed)
-        case .heart:
-            guard series.heartRateElapsed != nil || series.heartRate.count == series.elapsed.count else { return [] }
-            let times = series.heartRateElapsed ?? series.elapsed
-            return paired(series.heartRate.map(Optional.some), elapsed: times).filter { $0.value > 0 }
-        case .power, .cadence: return []
-        }
-    }
-    private static func paired(_ values: [Double?], elapsed: [Double]) -> [ChartPoint] {
-        values.enumerated().compactMap { index, value in
-            guard let value, index < elapsed.count, value.isFinite, elapsed[index].isFinite else { return nil }
-            return ChartPoint(id: index, seconds: elapsed[index], value: value)
-        }
-    }
 }
 
 /// The shared cursor belongs to this chart subtree, so dragging never invalidates
