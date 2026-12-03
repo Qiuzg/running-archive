@@ -179,5 +179,16 @@ import Foundation
         check(retry == 11, "failed operations may be retried immediately")
         let independent = try await pool.value(for: "other-run") { 13 }
         check(independent == 13, "different workout IDs keep independent requests")
+
+        check(!ArchiveBackgroundDelivery.shouldEnable(authorized: false, automaticSyncEnabled: true,
+            automaticSyncConfigured: true, trainingConfigured: true), "background delivery requires health authorization")
+        check(ArchiveBackgroundDelivery.shouldEnable(authorized: true, automaticSyncEnabled: true,
+            automaticSyncConfigured: true, trainingConfigured: false), "automatic sync alone keeps background delivery enabled")
+        check(ArchiveBackgroundDelivery.shouldEnable(authorized: true, automaticSyncEnabled: false,
+            automaticSyncConfigured: true, trainingConfigured: true), "AI training keeps background delivery enabled without automatic sync")
+        check(!ArchiveBackgroundDelivery.shouldEnable(authorized: true, automaticSyncEnabled: false,
+            automaticSyncConfigured: true, trainingConfigured: false), "neither automatic sync nor AI avoids empty background wakes")
+        check(!ArchiveBackgroundDelivery.shouldEnable(authorized: true, automaticSyncEnabled: true,
+            automaticSyncConfigured: false, trainingConfigured: false), "an unconfigured server does not arm background delivery")
     }
 }

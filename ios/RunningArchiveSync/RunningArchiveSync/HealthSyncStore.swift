@@ -38,6 +38,7 @@ final class HealthSyncViewModel: ObservableObject {
     private var wakeTask: Task<Void, Never>?
     private var automaticQueued = false
     private var foreground = false
+    private var backgroundCheckActive = false
     private var nextCheck = Date.distantPast
     private var retryAfter = Date.distantPast
     private var failureCount = 0
@@ -62,6 +63,11 @@ final class HealthSyncViewModel: ObservableObject {
     }
 
     var configured: Bool { !savedToken.isEmpty && (try? SyncAPI.endpoint(baseURL: savedURL)) != nil }
+
+    private var canSync: Bool { foreground || backgroundCheckActive }
+    private var authorizationWasRequested: Bool {
+        defaults.bool(forKey: "syncAuthorizationReady") || defaults.bool(forKey: "healthReadAuthorization-v3")
+    }
 
     @discardableResult func saveSettings(schedule: Bool = true) -> Bool {
         guard !isWorking else { return false }
@@ -116,6 +122,15 @@ final class HealthSyncViewModel: ObservableObject {
         requestAutomaticCheck(changed: true)
     }
 
+    /// A bounded pass used by the HealthKit observer while the app is in the background.
+    /// It never asks for new authorization and does not arm a foreground timer.
+    func runBackgroundCheck() async {
+        guard !foreground, automaticEnabled, configured, !backgroundCheckActive, !isWorking else { return }
+        backgroundCheckActive = true
+        defer { backgroundCheckActive = false; updateAutomaticStatus() }
+        await checkAutomatically(background: true)
+    }
+
     func requestAutomaticCheck(changed: Bool = false) {
         guard foreground, automaticEnabled, configured else { updateAutomaticStatus(); return }
         if changed { nextCheck = .distantPast }
@@ -167,8 +182,8 @@ final class HealthSyncViewModel: ObservableObject {
     private func updateAutomaticStatus() {
         if !automaticEnabled { automaticStatus = "自动同步已关闭" }
         else if !configured { automaticStatus = "请先保存服务器地址和令牌" }
-        else if !foreground { automaticStatus = "回到 App 后继续自动同步" }
         else if isWorking { automaticStatus = status }
+        else if !foreground { automaticStatus = "回到 App 后继续自动同步" }
         else if now() < retryAfter { automaticStatus = "同步未完成，稍后自动重试" }
         else if pendingAutomaticCount > 0 { automaticStatus = "等待自动上传 \(pendingAutomaticCount) 条跑步" }
         else { automaticStatus = "已开启，App 在前台时每分钟检查新增跑步" }
@@ -214,18 +229,24 @@ final class HealthSyncViewModel: ObservableObject {
         return result
     }
 
-    private func checkAutomatically() async {
+    private func checkAutomatically(background: Bool = false) async {
         await work("正在检查新增跑步…") { [self] in
-            guard foreground, automaticEnabled, configured else { return }
+            guard canSync, automaticEnabled, configured else { return }
             let time = now()
             // Establish the lower bound even if authorization or the first query needs a later retry.
             let start = defaults.object(forKey: cutoffKey) as? Date ?? Calendar.current.date(byAdding: .day, value: -7, to: time)!
             defaults.set(start, forKey: cutoffKey)
             if !automaticAuthorizationRequested {
-                try await dependencies.authorize()
-                automaticAuthorizationRequested = true
+                if background {
+                    guard authorizationWasRequested else { return }
+                    automaticAuthorizationRequested = true
+                } else {
+                    try await dependencies.authorize()
+                    automaticAuthorizationRequested = true
+                    defaults.set(true, forKey: "syncAuthorizationReady")
+                }
             }
-            guard foreground, automaticEnabled else { return }
+            guard canSync, automaticEnabled else { return }
             let all = try await pending().filter { $0.date >= start && $0.date <= time }
             let ready = all.filter { ($0.endDate ?? $0.date.addingTimeInterval($0.duration)).addingTimeInterval(120) <= time }
             if ready.isEmpty { status = all.isEmpty ? "没有新增跑步需要上传。更早记录可手动补传。" : "跑步刚结束，等待健康数据写入后自动上传…" }
@@ -242,6 +263,7 @@ final class HealthSyncViewModel: ObservableObject {
         await work("正在请求健康数据权限…") { [self] in
             try await dependencies.authorize()
             automaticAuthorizationRequested = true
+            defaults.set(true, forKey: "syncAuthorizationReady")
             let all = try await pending()
             selectedIDs = Set(all.prefix(30).map(\.id))
             status = all.isEmpty ? "没有发现未同步的跑步。" : "发现 \(all.count) 条未同步跑步，已预选最近 \(selectedIDs.count) 条。"
@@ -265,7 +287,7 @@ final class HealthSyncViewModel: ObservableObject {
         var synced = syncedIDs(), completed = 0, created = 0, updated = 0, heartRatePoints = 0
         var failures: [String] = []
         for (index, workout) in workouts.enumerated() {
-            if automatic && (!automaticEnabled || !foreground) { break }
+            if automatic && (!automaticEnabled || !canSync) { break }
             try Task.checkCancellation()
             syncProgress = Double(index) / Double(workouts.count)
             status = "\(automatic ? "自动上传" : "上传")第 \(index + 1)/\(workouts.count) 条跑步…"
@@ -273,7 +295,7 @@ final class HealthSyncViewModel: ObservableObject {
             var attemptedUpload = false
             do {
                 guard let payload = try await dependencies.payload(workout.id) else { throw SyncAPIError.server(0, "暂时无法读取运动，稍后重试") }
-                if automatic && (!automaticEnabled || !foreground) { break }
+                if automatic && (!automaticEnabled || !canSync) { break }
                 attemptedUpload = true
                 let response = try await dependencies.upload(payload, url, secret)
                 guard let acknowledgement = response.synced.first(where: { $0.id == workout.id && ["created", "updated"].contains($0.status) }) else {

@@ -179,3 +179,12 @@ final class ArchiveQueryContinuation<Value>: @unchecked Sendable {
         pending?.resume(throwing: CancellationError())
     }
 }
+
+/// Background delivery is only useful when a foreground-authorized device has
+/// work that can make progress while the app is not active.
+enum ArchiveBackgroundDelivery {
+    static func shouldEnable(authorized: Bool, automaticSyncEnabled: Bool,
+                             automaticSyncConfigured: Bool, trainingConfigured: Bool) -> Bool {
+        authorized && ((automaticSyncEnabled && automaticSyncConfigured) || trainingConfigured)
+    }
+}

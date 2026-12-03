@@ -486,9 +486,22 @@ final class RunningArchiveRuntime {
     func startObserving() {
         guard observer == nil, HKHealthStore.isHealthDataAvailable() else { return }
         let query = HKObserverQuery(sampleType: .workoutType(), predicate: HKQuery.predicateForWorkouts(with: .running)) { _, completion, _ in
+            // Acknowledge before any read. A full refresh or upload can outlive
+            // HealthKit's background budget; the durable sync ledger resumes later.
+            completion()
             Task { @MainActor in
-                await RunningArchiveRuntime.shared.refresh(authorize: false, scanRoutes: false, changed: true)
-                completion() // Acknowledge HealthKit promptly; model requests use their own background task.
+                let runtime = RunningArchiveRuntime.shared
+                let work = Task { @MainActor in
+                    if runtime.sync.automaticEnabled && runtime.sync.configured {
+                        await runtime.sync.runBackgroundCheck()
+                    }
+                    await runtime.refresh(authorize: false, scanRoutes: false, changed: true)
+                }
+                let taskID = UIApplication.shared.beginBackgroundTask(withName: "HealthKit 后台同步") {
+                    work.cancel()
+                }
+                await work.value
+                if taskID != .invalid { UIApplication.shared.endBackgroundTask(taskID) }
             }
         }
         observer = query
@@ -516,8 +529,18 @@ final class RunningArchiveRuntime {
         if changed { sync.requestAutomaticCheck(changed: true) }
         await refreshGate.refresh(ArchiveRefreshRequest(authorize: authorize, scanRoutes: scanRoutes, force: force, changed: changed)) { [self] request in
             await archive.load(force: true, authorize: request.authorize, scanRoutes: request.scanRoutes)
-            if request.authorize, training.configured {
-                try? await health.enableBackgroundDelivery(for: .workoutType(), frequency: .immediate)
+            if request.authorize {
+                let wantsBackgroundWork = ArchiveBackgroundDelivery.shouldEnable(
+                    authorized: true,
+                    automaticSyncEnabled: sync.automaticEnabled,
+                    automaticSyncConfigured: sync.configured,
+                    trainingConfigured: training.configured
+                )
+                if wantsBackgroundWork {
+                    try? await health.enableBackgroundDelivery(for: .workoutType(), frequency: .immediate)
+                } else {
+                    try? await health.disableBackgroundDelivery(for: .workoutType())
+                }
             }
             guard archive.errorMessage == nil, !archive.isLoading else { return false }
             analytics.updateSummaries(archive.activities)

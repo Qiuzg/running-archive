@@ -185,6 +185,45 @@ import Foundation
         decoder.dateDecodingStrategy = .iso8601
         let decodedLegacy = try decoder.decode(WorkoutPayload.self, from: legacyJSON)
         check(decodedLegacy.elevationGainM == nil, "legacy WorkoutPayload without elevation_gain_m remains decodable")
+
+        // A HealthKit background wake can upload a new workout without a foreground scene.
+        let backgroundSuite = "sync-background-\(UUID())"
+        let backgroundDefaults = UserDefaults(suiteName: backgroundSuite)!
+        defer { backgroundDefaults.removePersistentDomain(forName: backgroundSuite) }
+        backgroundDefaults.set("https://example.test", forKey: "serverURL")
+        backgroundDefaults.set(true, forKey: "heartRateCondensedSeriesResyncV2")
+        backgroundDefaults.set(true, forKey: "syncAuthorizationReady")
+        all = [preview("background-only", age: 3600)]
+        let backgroundUploads = uploads.count, backgroundAuthorizations = authorizations
+        let backgroundStore = HealthSyncViewModel(defaults: backgroundDefaults, token: "test-only",
+            dependencies: deps, now: { time })
+        await backgroundStore.runBackgroundCheck()
+        check(uploads.count == backgroundUploads + 1 && uploads.last == "background-only",
+              "background pass uploads a new workout without foreground activation")
+        check(authorizations == backgroundAuthorizations,
+              "background pass never prompts for HealthKit authorization")
+        check(backgroundStore.nextAutomaticCheck == nil,
+              "background pass does not arm a foreground timer")
+
+        let unauthorizedSuite = "sync-background-unauthorized-\(UUID())"
+        let unauthorizedDefaults = UserDefaults(suiteName: unauthorizedSuite)!
+        defer { unauthorizedDefaults.removePersistentDomain(forName: unauthorizedSuite) }
+        unauthorizedDefaults.set("https://example.test", forKey: "serverURL")
+        unauthorizedDefaults.set(true, forKey: "heartRateCondensedSeriesResyncV2")
+        all = [preview("background-unauthorized", age: 3600)]
+        let unauthorizedReads = reads, unauthorizedAuthorizations = authorizations
+        let unauthorized = HealthSyncViewModel(defaults: unauthorizedDefaults, token: "test-only",
+            dependencies: deps, now: { time })
+        await unauthorized.runBackgroundCheck()
+        check(reads == unauthorizedReads && authorizations == unauthorizedAuthorizations,
+              "background pass without prior authorization does not query or prompt")
+
+        backgroundStore.setAutomaticEnabled(false)
+        all = [preview("background-disabled", age: 3600)]
+        let disabledUploads = uploads.count
+        await backgroundStore.runBackgroundCheck()
+        check(uploads.count == disabledUploads,
+              "background pass respects the automatic-sync switch")
         print("PASS: \(checks) automatic sync checks; no live server requests")
     }
 
