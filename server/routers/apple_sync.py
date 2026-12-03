@@ -11,6 +11,17 @@ from sqlalchemy.orm import Session
 from ..snapshot_refresh import request_refresh
 from ..database import get_db
 from ..models import Race, Route, RunRecord
+from ..race_classifier import (
+    GENERIC_RUN_NAMES,
+    build_run_title,
+    classify_race,
+    compute_elevation_gain,
+    default_race_name,
+    extract_local_datetime,
+    infer_city,
+    recompute_race_pbs,
+    route_name_for,
+)
 from ..schemas import (
     AppleWorkoutSyncRequest,
     AppleWorkoutSyncResponse,
@@ -65,7 +76,7 @@ def sample_coordinates(coordinates: list[list[float]], limit: int = 300) -> list
 
 
 def elevation_gain(elevations: list[float]) -> float:
-    return round(sum(max(0.0, current - previous) for previous, current in zip(elevations, elevations[1:])), 1)
+    return compute_elevation_gain(elevations)
 
 
 def duration_text(seconds: float) -> str:
@@ -101,12 +112,13 @@ def workout_date(run_id: str, start_date: datetime):
     return start_date.date()
 
 
-def upsert_workout(data, db: Session) -> AppleWorkoutSyncResult:
+def upsert_workout(data, db: Session) -> tuple[AppleWorkoutSyncResult, bool]:
     run_id = data.id.strip()
     if not run_id or len(run_id) > 128:
         raise HTTPException(status_code=422, detail="Invalid workout id")
 
     race = db.query(Race).filter(Race.source_run_id == run_id).first()
+    existing_run = db.get(RunRecord, run_id)
     points = sorted(data.route_points, key=lambda point: point.timestamp)
     trimmed = trim_route(points, PRIVACY_RADIUS_METERS)
     heart_rate = [round(sample.value) for sample in data.heart_rate_samples]
@@ -114,6 +126,46 @@ def upsert_workout(data, db: Session) -> AppleWorkoutSyncResult:
     intervals = interval_payloads(data)
     candidate_route_id = race.route_id if race and race.route_id else f"route-{run_id}"
     route = db.get(Route, candidate_route_id)
+
+    local_dt = extract_local_datetime(run_id, data.start_date)
+    date_val = workout_date(run_id, data.start_date)
+    date_str = date_val.isoformat()
+    raw_coords = [[point.longitude, point.latitude] for point in trimmed] if trimmed else (
+        route.coordinates or route.preview_coordinates if route else []
+    )
+    inferred_city = (data.city or "").strip() or (
+        race.city.strip() if race and race.city else ""
+    ) or (
+        route.city.strip() if route and route.city else ""
+    ) or (
+        existing_run.city.strip() if existing_run and existing_run.city else ""
+    ) or infer_city(raw_coords)
+
+    race_created = False
+    if race is None and not (existing_run and getattr(existing_run, "race_excluded", False)):
+        classified = classify_race(run_id, data.start_date, data.distance_km)
+        if classified:
+            race_type, _ = classified
+            race = Race(
+                id=f"race-{run_id}",
+                source_run_id=run_id,
+                name=default_race_name(race_type, date_str, inferred_city),
+                type=race_type,
+                date=date_val,
+                city=inferred_city,
+                country="",
+                distance_km=data.distance_km,
+                finish_time=duration_text(data.duration_seconds),
+                pace=pace_text(data.distance_km, data.duration_seconds),
+                bib_number="",
+                is_pb=False,
+                notes="",
+                photos=[],
+                customized=False,
+            )
+            db.add(race)
+            race_created = True
+
     route_id = None
     if trimmed:
         route_id = candidate_route_id
@@ -134,11 +186,17 @@ def upsert_workout(data, db: Session) -> AppleWorkoutSyncResult:
             db.add(route)
         if race:
             route.name = race.name
-        elif not route.name:
-            route.name = data.name
-        route.city = data.city or (race.city if race else route.city or "")
+        elif (route.name or "").strip() in GENERIC_RUN_NAMES:
+            if (data.name or "").strip() not in GENERIC_RUN_NAMES:
+                route.name = data.name.strip()
+            else:
+                route.name = route_name_for(local_dt, inferred_city, data.distance_km, date_str)
+        route.city = (race.city if race and race.customized and race.city else inferred_city) or route.city or ""
         route.distance_km = data.distance_km
-        route.elevation_gain = elevation_gain(elevations)
+        if data.elevation_gain_m is not None and data.elevation_gain_m >= 0:
+            route.elevation_gain = round(float(data.elevation_gain_m), 1)
+        else:
+            route.elevation_gain = elevation_gain(elevations)
         route.point_count = len(coordinates)
         route.privacy = f"healthkit start/end {PRIVACY_RADIUS_METERS}m hidden"
         route.hidden_start_end_meters = PRIVACY_RADIUS_METERS
@@ -168,6 +226,12 @@ def upsert_workout(data, db: Session) -> AppleWorkoutSyncResult:
         race.distance_km = data.distance_km
         race.finish_time = duration_text(data.duration_seconds)
         race.pace = pace_text(data.distance_km, data.duration_seconds)
+        if not race.customized and inferred_city and not race.city:
+            if race.name == default_race_name(race.type, date_str, ""):
+                race.name = default_race_name(race.type, date_str, inferred_city)
+                if route is not None:
+                    route.name = race.name
+            race.city = inferred_city
         if route_id:
             race.route_id = route_id
         for field, value in (
@@ -178,21 +242,27 @@ def upsert_workout(data, db: Session) -> AppleWorkoutSyncResult:
         ):
             if value is not None:
                 setattr(race, field, value)
-        duplicate_run = db.get(RunRecord, run_id)
-        if duplicate_run:
-            db.delete(duplicate_run)
-        return AppleWorkoutSyncResult(id=run_id, status="updated", route_points=len(trimmed))
+        if existing_run:
+            db.delete(existing_run)
+        return AppleWorkoutSyncResult(
+            id=run_id,
+            status="created" if race_created else "updated",
+            route_points=len(trimmed),
+        ), True
 
-    run = db.get(RunRecord, run_id)
+    run = existing_run
     status = "updated" if run else "created"
     if run is None:
         run = RunRecord(id=run_id)
         db.add(run)
-    if not run.name:
-        run.name = data.name
-    run.date = workout_date(run_id, data.start_date)
-    if data.city:
-        run.city = data.city
+    if (run.name or "").strip() in GENERIC_RUN_NAMES:
+        if (data.name or "").strip() not in GENERIC_RUN_NAMES:
+            run.name = data.name.strip()
+        else:
+            run.name = build_run_title(local_dt, inferred_city, data.distance_km)
+    run.date = date_val
+    if inferred_city and not (run.city or "").strip():
+        run.city = inferred_city
     run.distance_km = data.distance_km
     run.duration = duration_text(data.duration_seconds)
     run.finish_time = run.duration
@@ -208,7 +278,7 @@ def upsert_workout(data, db: Session) -> AppleWorkoutSyncResult:
         if value is not None:
             setattr(run, field, value)
     run.source = "healthkit"
-    return AppleWorkoutSyncResult(id=run_id, status=status, route_points=len(trimmed))
+    return AppleWorkoutSyncResult(id=run_id, status=status, route_points=len(trimmed)), False
 
 
 @router.post("/apple-workouts", response_model=AppleWorkoutSyncResponse)
@@ -220,9 +290,15 @@ def sync_apple_workouts(
     if not 1 <= len(request.workouts) <= 50:
         raise HTTPException(status_code=422, detail="Send between 1 and 50 workouts")
     results = []
+    touched_race = False
     try:
         for workout in request.workouts:
-            results.append(upsert_workout(workout, db))
+            result, is_race = upsert_workout(workout, db)
+            results.append(result)
+            touched_race = touched_race or is_race
+        if touched_race:
+            db.flush()
+            recompute_race_pbs(db)
         db.commit()
     except OperationalError as error:
         db.rollback()

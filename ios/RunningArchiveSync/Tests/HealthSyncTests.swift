@@ -172,6 +172,19 @@ import Foundation
         check((try? SyncAPI.endpoint(baseURL: "https://example.test/run/"))?.path == "/run/api/sync/apple-workouts", "base path retained")
         check((try? SyncAPI.endpoint(baseURL: "http://localhost:8000"))?.scheme == "http", "localhost development supported")
         await checkScheduledPolling()
+        let encoder = JSONEncoder()
+        encoder.keyEncodingStrategy = .convertToSnakeCase
+        encoder.dateEncodingStrategy = .iso8601
+        let withElevation = WorkoutPayload(id: "elev", name: "run", startDate: time, distanceKm: 10, durationSeconds: 3000, city: "", avgHeartRate: nil, maxHeartRate: nil, avgCadence: nil, avgPower: nil, routePoints: [], heartRateSamples: [], runningSpeedSamples: nil, intervals: nil, elevationGainM: 86.5)
+        let encoded = try encoder.encode(withElevation)
+        let jsonObject = try JSONSerialization.jsonObject(with: encoded) as? [String: Any]
+        check(jsonObject?["elevation_gain_m"] as? Double == 86.5, "WorkoutPayload encodes elevation_gain_m in snake_case")
+        let legacyJSON = #"{"id":"legacy","name":"run","start_date":"2026-01-01T00:00:00Z","distance_km":5,"duration_seconds":1500,"city":"","route_points":[],"heart_rate_samples":[]}"#.data(using: .utf8)!
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        decoder.dateDecodingStrategy = .iso8601
+        let decodedLegacy = try decoder.decode(WorkoutPayload.self, from: legacyJSON)
+        check(decodedLegacy.elevationGainM == nil, "legacy WorkoutPayload without elevation_gain_m remains decodable")
         print("PASS: \(checks) automatic sync checks; no live server requests")
     }
 

@@ -16,8 +16,8 @@ from sqlalchemy.orm import sessionmaker
 
 from server.database import Base, get_db
 from server.models import Route, RunRecord
+from server.race_classifier import ensure_schema_columns
 from server.routers import apple_sync
-from server.schema_upgrade import ensure_compatible_schema
 
 
 class SchemaUpgradeTests(unittest.TestCase):
@@ -28,23 +28,31 @@ class SchemaUpgradeTests(unittest.TestCase):
         with sqlite3.connect(self.path) as db:
             db.execute("CREATE TABLE routes (id TEXT PRIMARY KEY, coordinates JSON)")
             db.execute("INSERT INTO routes VALUES (?, ?)", ("existing", "[[118,32]]"))
+        self.engine = create_engine(
+            f"sqlite:///{self.path}",
+            connect_args={"check_same_thread": False, "timeout": 30},
+        )
+        self.addCleanup(self.engine.dispose)
 
     def test_concurrent_upgrade_preserves_records_and_is_repeatable(self):
         with ThreadPoolExecutor(max_workers=4) as pool:
-            list(pool.map(ensure_compatible_schema, [self.path] * 8))
+            list(pool.map(lambda _: ensure_schema_columns(self.engine), range(8)))
         with sqlite3.connect(self.path) as db:
             self.assertEqual(db.execute("SELECT * FROM routes").fetchall(),
                              [("existing", "[[118,32]]", None)])
             db.execute("UPDATE routes SET intervals = ?", ('[{"index":1}]',))
-        ensure_compatible_schema(self.path)
+        ensure_schema_columns(self.engine)
         with sqlite3.connect(self.path) as db:
             self.assertEqual(db.execute("SELECT intervals FROM routes").fetchone()[0],
                              '[{"index":1}]')
 
-    def test_missing_database_is_left_for_table_creation(self):
-        missing = self.path.with_name("new.db")
-        ensure_compatible_schema(missing)
-        self.assertFalse(missing.exists())
+    def test_empty_database_is_left_for_table_creation(self):
+        empty = self.path.with_name("new.db")
+        engine = create_engine(f"sqlite:///{empty}", connect_args={"check_same_thread": False})
+        self.addCleanup(engine.dispose)
+        ensure_schema_columns(engine)
+        with sqlite3.connect(empty) as db:
+            self.assertEqual(db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall(), [])
 
     def test_actual_api_startup_upgrades_existing_database(self):
         engine = create_engine(f"sqlite:///{self.path}")
@@ -74,7 +82,7 @@ class AppleSyncTests(unittest.TestCase):
         # Exercise the same legacy table shape that production was using.
         with sqlite3.connect(path) as db:
             db.execute("ALTER TABLE routes DROP COLUMN intervals")
-        ensure_compatible_schema(path)
+        ensure_schema_columns(self.engine)
         self.sessions = sessionmaker(bind=self.engine)
 
         def test_db():

@@ -7,6 +7,7 @@ Run from the project root:
 import json
 import os
 import re
+import sqlite3
 import sys
 from datetime import date
 from pathlib import Path
@@ -19,7 +20,7 @@ from sqlalchemy.orm import sessionmaker
 
 from server.database import DB_PATH, Base
 from server.models import Route, Race, RunRecord, CityBoundary, Profile
-from server.schema_upgrade import ensure_compatible_schema
+from server.race_classifier import ensure_schema_columns, recompute_race_pbs
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
@@ -75,16 +76,38 @@ def remove_sqlite_sidecars(db_path: Path):
         db_path.with_name(db_path.name + suffix).unlink(missing_ok=True)
 
 
+def ensure_compatible_schema(db_path: Path):
+    """Add new nullable columns before reading records from an older DB.
+
+    ``create_all`` does not alter existing SQLite tables. Adding the column
+    first lets ``read_synced_records`` use the current ORM model without
+    dropping HealthKit records during the rebuild migration.
+    """
+    if not db_path.exists():
+        return
+    temp_engine = create_engine(
+        f"sqlite:///{db_path}",
+        connect_args={"check_same_thread": False},
+        echo=False,
+    )
+    try:
+        ensure_schema_columns(temp_engine)
+    finally:
+        temp_engine.dispose()
+
+
 def read_synced_records(session_factory):
-    # HealthKit records arrive directly on the server and do not exist in the
-    # generated JS source. Preserve them while rebuilding the portable data.
+    # HealthKit and server-edited records do not exist in the generated JS
+    # source. Preserve them while rebuilding the portable data.
     synced_runs = []
     synced_routes_by_id = {}
     synced_races = []
     existing = None
     try:
         existing = session_factory()
-        for run in existing.query(RunRecord).filter(RunRecord.source == "healthkit").all():
+        for run in existing.query(RunRecord).filter(
+            (RunRecord.source.in_(("healthkit", "manual"))) | (RunRecord.race_excluded == True)  # noqa: E712
+        ).all():
             synced_runs.append({column.name: getattr(run, column.name) for column in RunRecord.__table__.columns})
             if run.route_id:
                 route = existing.get(Route, run.route_id)
@@ -92,25 +115,28 @@ def read_synced_records(session_factory):
                     synced_routes_by_id[route.id] = {
                         column.name: getattr(route, column.name) for column in Route.__table__.columns
                     }
-        # Race workouts do not have a duplicate RunRecord. The privacy marker
-        # lets their richer HealthKit route and metrics survive future rebuilds.
         for route in existing.query(Route).filter(Route.privacy.like("healthkit %")).all():
             synced_routes_by_id[route.id] = {
                 column.name: getattr(route, column.name) for column in Route.__table__.columns
             }
         for race in existing.query(Race).all():
             route = existing.get(Route, race.route_id) if race.route_id else None
-            if route and route.privacy.startswith("healthkit "):
+            is_healthkit_route = bool(route and (route.privacy or "").startswith("healthkit "))
+            is_server_race = bool(
+                getattr(race, "customized", False)
+                or is_healthkit_route
+                or str(race.id).startswith("manual-")
+                or str(race.id).startswith("race-apple-")
+            )
+            if is_server_race:
+                if route and route.id not in synced_routes_by_id:
+                    synced_routes_by_id[route.id] = {
+                        column.name: getattr(route, column.name) for column in Route.__table__.columns
+                    }
                 synced_races.append({
-                    "source_run_id": race.source_run_id,
-                    "distance_km": race.distance_km,
-                    "finish_time": race.finish_time,
-                    "pace": race.pace,
-                    "route_id": race.route_id,
-                    "avg_heart_rate": race.avg_heart_rate,
-                    "max_heart_rate": race.max_heart_rate,
-                    "avg_cadence": race.avg_cadence,
-                    "avg_power": race.avg_power,
+                    "full": {column.name: getattr(race, column.name) for column in Race.__table__.columns},
+                    "customized": bool(getattr(race, "customized", False)),
+                    "is_healthkit_route": is_healthkit_route,
                 })
     except Exception:
         # First migration or an older/incompatible database.
@@ -278,8 +304,8 @@ def migrate_data(db_path: Path = DB_PATH):
                 db.add(CityBoundary(city=city_name, geojson=geojson))
 
         # HealthKit uses the same deterministic IDs as the full Apple
-        # export. Its denser route/heart-rate data must replace generated
-        # rows with the same ID, rather than being discarded on deploy.
+        # export. Its denser route/heart-rate data and server-managed races
+        # must survive rebuilds on deploy rather than being discarded.
         db.flush()
         for route_data in synced_routes_by_id.values():
             route = db.get(Route, route_data["id"])
@@ -289,12 +315,24 @@ def migrate_data(db_path: Path = DB_PATH):
                 for key, value in route_data.items():
                     setattr(route, key, value)
         db.flush()
-        for race_data in synced_races:
-            race = db.query(Race).filter(Race.source_run_id == race_data["source_run_id"]).first()
-            if race:
-                for key, value in race_data.items():
-                    if key != "source_run_id":
+        for entry in synced_races:
+            full = entry["full"]
+            race = db.get(Race, full["id"])
+            if race is None and full.get("source_run_id"):
+                race = db.query(Race).filter(Race.source_run_id == full["source_run_id"]).first()
+            if race is None:
+                db.add(Race(**full))
+            elif entry["customized"]:
+                for key, value in full.items():
+                    if key != "id":
                         setattr(race, key, value)
+            elif entry["is_healthkit_route"]:
+                for key in (
+                    "distance_km", "finish_time", "pace", "route_id",
+                    "avg_heart_rate", "max_heart_rate", "avg_cadence", "avg_power",
+                ):
+                    setattr(race, key, full[key])
+        db.flush()
         for run_data in synced_runs:
             is_migrated_race = db.query(Race).filter(Race.source_run_id == run_data["id"]).first() is not None
             if is_migrated_race:
@@ -306,6 +344,8 @@ def migrate_data(db_path: Path = DB_PATH):
                 for key, value in run_data.items():
                     setattr(run, key, value)
 
+        db.flush()
+        recompute_race_pbs(db)
         db.commit()
         counts = verify_counts(db)
         verify_integrity(target_engine)

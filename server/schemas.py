@@ -26,6 +26,7 @@ class RouteDetail(RouteSummary):
 # ---- Race schemas ----
 class RaceSummary(BaseModel):
     id: str
+    source_run_id: Optional[str] = None
     name: str
     type: str
     date: date
@@ -36,6 +37,7 @@ class RaceSummary(BaseModel):
     pace: str = ""
     bib_number: str = ""
     is_pb: bool = False
+    customized: bool = False
     route_id: Optional[str] = None
     notes: str = ""
     photos: list = []
@@ -64,6 +66,8 @@ class RunSummary(BaseModel):
     route_id: Optional[str] = None
     avg_heart_rate: Optional[int] = None
     avg_power: Optional[float] = None
+    source: str = "apple"
+    race_excluded: bool = False
 
     model_config = {"from_attributes": True}
 
@@ -158,6 +162,28 @@ class RaceCreate(BaseModel):
     avg_power: Optional[float] = None
 
 
+class RaceUpdate(BaseModel):
+    name: Optional[str] = None
+    type: Optional[str] = None
+    date: Optional[date] = None
+    city: Optional[str] = None
+    country: Optional[str] = None
+    distance_km: Optional[float] = None
+    finish_time: Optional[str] = None
+    pace: Optional[str] = None
+    bib_number: Optional[str] = None
+    notes: Optional[str] = None
+
+
+class PromoteRunRequest(BaseModel):
+    name: Optional[str] = None
+    type: Optional[str] = None
+    city: Optional[str] = None
+    country: Optional[str] = None
+    bib_number: str = ""
+    notes: str = ""
+
+
 # ---- Apple Health incremental sync ----
 class HealthRoutePoint(BaseModel):
     timestamp: datetime
@@ -200,6 +226,7 @@ class AppleWorkoutSync(BaseModel):
     max_heart_rate: Optional[int] = None
     avg_cadence: Optional[float] = None
     avg_power: Optional[float] = None
+    elevation_gain_m: Optional[float] = None
     route_points: list[HealthRoutePoint] = []
     heart_rate_samples: list[HealthMetricSample] = []
     intervals: list[HealthWorkoutInterval] = []
